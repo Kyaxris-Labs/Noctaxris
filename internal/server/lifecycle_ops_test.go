@@ -281,6 +281,9 @@ func TestEventBridgeBusPermissionAndRuleLifecycle(t *testing.T) {
 		"Action":       "events:PutEvents",
 		"Principal":    "*",
 		"StatementId":  "allow-all",
+		"Condition": map[string]any{
+			"StringEquals": map[string]any{"aws:SourceAccount": "123456789012"},
+		},
 	}, now)
 	if put.Code != http.StatusOK {
 		t.Fatalf("PutPermission %d %s", put.Code, put.Body.String())
@@ -433,10 +436,10 @@ func TestKMSGrantTagReEncryptAndPolicy(t *testing.T) {
 	}
 
 	grant := mustKMSJSON(t, handler, "CreateGrant", map[string]any{
-		"KeyId":             keyID,
-		"GranteePrincipal":  "arn:aws:iam::" + testAccountID + ":root",
-		"Operations":        []string{"Encrypt", "Decrypt"},
-		"Name":              "lab-grant",
+		"KeyId":            keyID,
+		"GranteePrincipal": "arn:aws:iam::" + testAccountID + ":root",
+		"Operations":       []string{"Encrypt", "Decrypt"},
+		"Name":             "lab-grant",
 	}, now)
 	if grant.Code != http.StatusOK {
 		t.Fatalf("CreateGrant %d %s", grant.Code, grant.Body.String())

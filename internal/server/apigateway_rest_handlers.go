@@ -71,6 +71,8 @@ func (s *Server) handleAPIGatewayREST(
 		s.apigwRESTDeleteApiKey(w, r, body, requestID, eventID, verified, readOnly, params)
 	case catalog.ActionAPIGatewayCreateUsagePlan:
 		s.apigwRESTCreateUsagePlan(w, r, body, requestID, eventID, verified, readOnly, params)
+	case catalog.ActionAPIGatewayUpdateUsagePlan:
+		s.apigwRESTUpdateUsagePlan(w, r, body, requestID, eventID, verified, readOnly, params)
 	case catalog.ActionAPIGatewayGetUsagePlan:
 		s.apigwRESTGetUsagePlan(w, r, body, requestID, eventID, verified, readOnly, params)
 	case catalog.ActionAPIGatewayGetUsagePlans:
@@ -142,6 +144,8 @@ func apiGatewayRESTAction(action string) string {
 		return catalog.ActionAPIGatewayDeleteApiKey
 	case "CreateUsagePlan":
 		return catalog.ActionAPIGatewayCreateUsagePlan
+	case "UpdateUsagePlan":
+		return catalog.ActionAPIGatewayUpdateUsagePlan
 	case "GetUsagePlan":
 		return catalog.ActionAPIGatewayGetUsagePlan
 	case "GetUsagePlans":
@@ -186,6 +190,7 @@ func isAPIGatewayRESTAction(action string) bool {
 		catalog.ActionAPIGatewayGetApiKeys,
 		catalog.ActionAPIGatewayDeleteApiKey,
 		catalog.ActionAPIGatewayCreateUsagePlan,
+		catalog.ActionAPIGatewayUpdateUsagePlan,
 		catalog.ActionAPIGatewayGetUsagePlan,
 		catalog.ActionAPIGatewayGetUsagePlans,
 		catalog.ActionAPIGatewayDeleteUsagePlan,
@@ -364,6 +369,10 @@ func resolveAPIGatewayUsagePlans(r *http.Request, body []byte, parts []string) (
 		}
 		if len(parts) == 3 && parts[2] == "keys" {
 			return catalog.ActionAPIGatewayGetUsagePlanKeys, injectJSONStringField(body, "usagePlanId", parts[1])
+		}
+	case http.MethodPatch:
+		if len(parts) == 2 {
+			return catalog.ActionAPIGatewayUpdateUsagePlan, injectJSONStringField(body, "usagePlanId", parts[1])
 		}
 	case http.MethodDelete:
 		if len(parts) == 2 {

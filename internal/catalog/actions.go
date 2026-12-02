@@ -961,6 +961,7 @@ const (
 	ActionAPIGatewayCreateUsagePlan    = "apigateway:CreateUsagePlan"
 	ActionAPIGatewayGetUsagePlan       = "apigateway:GetUsagePlan"
 	ActionAPIGatewayGetUsagePlans      = "apigateway:GetUsagePlans"
+	ActionAPIGatewayUpdateUsagePlan    = "apigateway:UpdateUsagePlan"
 	ActionAPIGatewayDeleteUsagePlan    = "apigateway:DeleteUsagePlan"
 	ActionAPIGatewayCreateUsagePlanKey = "apigateway:CreateUsagePlanKey"
 	ActionAPIGatewayGetUsagePlanKeys   = "apigateway:GetUsagePlanKeys"

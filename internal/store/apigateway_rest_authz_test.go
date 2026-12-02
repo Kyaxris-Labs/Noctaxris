@@ -64,7 +64,7 @@ func TestRestAuthorizerApiKeyUsagePlan(t *testing.T) {
 	}
 	plan, err := st.CreateRestUsagePlan(acct, "plan", "", []store.RestUsagePlanStage{
 		{APIID: api.APIID, Stage: "dev"},
-	})
+	}, store.RestUsagePlanThrottle{}, store.RestUsagePlanQuota{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestRestAuthzCRUDDeletesAndParseStages(t *testing.T) {
 
 	plan, err := st.CreateRestUsagePlan(acct, "plan-cov", "d", []store.RestUsagePlanStage{
 		{APIID: api.APIID, Stage: "dev"},
-	})
+	}, store.RestUsagePlanThrottle{}, store.RestUsagePlanQuota{})
 	if err != nil {
 		t.Fatal(err)
 	}

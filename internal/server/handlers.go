@@ -739,6 +739,56 @@ func (s *Server) authorizeDataplaneOR(
 	return true
 }
 
+// mergeKMSResourceAliasKeys sets kms:ResourceAliases when resource is a KMS key ARN.
+// Values are alias/<name> from the alias table. A key with no aliases still sets
+// an empty list so ForAnyValue does not match. Other resources are left unset.
+func (s *Server) mergeKMSResourceAliasKeys(keys map[string]string, resource string) error {
+	accountID, keyID, ok := kmsKeyResource(resource)
+	if !ok {
+		return nil
+	}
+	if keys == nil {
+		return fmt.Errorf("kms resource aliases: nil condition keys")
+	}
+	aliases, err := s.store.ListAliases(accountID)
+	if err != nil {
+		return fmt.Errorf("kms resource aliases: %w", err)
+	}
+	names := make([]string, 0)
+	for _, a := range aliases {
+		if a.TargetKeyID != keyID {
+			continue
+		}
+		name := strings.TrimSpace(a.AliasName)
+		if name == "" {
+			continue
+		}
+		if !strings.HasPrefix(name, "alias/") {
+			name = "alias/" + name
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	keys["kms:ResourceAliases"] = authz.FormatMultiValueConditionKey(names)
+	return nil
+}
+
+func kmsKeyResource(resource string) (accountID, keyID string, ok bool) {
+	parts := strings.SplitN(strings.TrimSpace(resource), ":", 6)
+	if len(parts) < 6 || parts[0] != "arn" || parts[1] != "aws" || parts[2] != "kms" {
+		return "", "", false
+	}
+	if !strings.HasPrefix(parts[5], "key/") {
+		return "", "", false
+	}
+	keyID = strings.TrimPrefix(parts[5], "key/")
+	accountID = parts[4]
+	if keyID == "" || accountID == "" {
+		return "", "", false
+	}
+	return accountID, keyID, true
+}
+
 func mergeEncryptionContextKeys(keys map[string]string, encCtx map[string]string) {
 	if keys == nil || len(encCtx) == 0 {
 		return
@@ -755,6 +805,7 @@ func mergeEncryptionContextKeys(keys map[string]string, encCtx map[string]string
 // authorizeDataplaneKMS applies SCP/RCP, EvaluateKMS, then always intersects
 // boundary (when set, non-root) and session (when present).
 // encCtx populates kms:EncryptionContext:* and kms:EncryptionContextKeys.
+// A KMS key ARN also sets kms:ResourceAliases from that key's aliases.
 func (s *Server) authorizeDataplaneKMS(
 	verified *authn.Verified,
 	action, resource, keyPolicy string,
@@ -766,6 +817,9 @@ func (s *Server) authorizeDataplaneKMS(
 		return false
 	}
 	ctx := s.requestContext(verified, action, resource)
+	if err := s.mergeKMSResourceAliasKeys(ctx.ConditionKeys, resource); err != nil {
+		return false
+	}
 	mergeEncryptionContextKeys(ctx.ConditionKeys, encCtx)
 	if authz.OrgFiltersDeny(ctx, in) {
 		return false

@@ -64,9 +64,12 @@ func TestEventBridgeBusRuleTargetPermissionMgmt(t *testing.T) {
 	}
 
 	putPerm := mustEventsJSON(t, handler, "PutPermission", map[string]any{
-		"Action":    "events:PutEvents",
-		"Principal": "*",
+		"Action":      "events:PutEvents",
+		"Principal":   "*",
 		"StatementId": "allow-all",
+		"Condition": map[string]any{
+			"StringEquals": map[string]any{"aws:SourceAccount": "123456789012"},
+		},
 	}, now)
 	if putPerm.Code != http.StatusOK {
 		t.Fatalf("PutPermission status=%d body=%q", putPerm.Code, putPerm.Body.String())

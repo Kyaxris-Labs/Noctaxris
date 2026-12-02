@@ -19,37 +19,37 @@ const (
 )
 
 const (
-	condOpStringEquals            = "StringEquals"
-	condOpStringLike              = "StringLike"
-	condOpStringNotLike           = "StringNotLike"
-	condOpArnLike                 = "ArnLike"
-	condOpArnEquals               = "ArnEquals"
-	condOpArnNotEquals            = "ArnNotEquals"
-	condOpArnNotLike              = "ArnNotLike"
-	condOpStringNotEquals         = "StringNotEquals"
-	condOpStringEqualsIfExists    = "StringEqualsIfExists"
-	condOpStringLikeIfExists      = "StringLikeIfExists"
-	condOpStringNotEqualsIfExists = "StringNotEqualsIfExists"
-	condOpStringNotLikeIfExists   = "StringNotLikeIfExists"
-	condOpNull                    = "Null"
-	condOpBool                    = "Bool"
-	condOpBoolIfExists            = "BoolIfExists"
-	condOpIpAddress               = "IpAddress"
-	condOpIpAddressIfExists       = "IpAddressIfExists"
-	condOpNotIpAddress            = "NotIpAddress"
-	condOpNotIpAddressIfExists    = "NotIpAddressIfExists"
-	condOpNumericEquals           = "NumericEquals"
-	condOpNumericNotEquals        = "NumericNotEquals"
-	condOpNumericLessThan         = "NumericLessThan"
-	condOpNumericLessThanEquals   = "NumericLessThanEquals"
-	condOpNumericGreaterThan      = "NumericGreaterThan"
+	condOpStringEquals             = "StringEquals"
+	condOpStringLike               = "StringLike"
+	condOpStringNotLike            = "StringNotLike"
+	condOpArnLike                  = "ArnLike"
+	condOpArnEquals                = "ArnEquals"
+	condOpArnNotEquals             = "ArnNotEquals"
+	condOpArnNotLike               = "ArnNotLike"
+	condOpStringNotEquals          = "StringNotEquals"
+	condOpStringEqualsIfExists     = "StringEqualsIfExists"
+	condOpStringLikeIfExists       = "StringLikeIfExists"
+	condOpStringNotEqualsIfExists  = "StringNotEqualsIfExists"
+	condOpStringNotLikeIfExists    = "StringNotLikeIfExists"
+	condOpNull                     = "Null"
+	condOpBool                     = "Bool"
+	condOpBoolIfExists             = "BoolIfExists"
+	condOpIpAddress                = "IpAddress"
+	condOpIpAddressIfExists        = "IpAddressIfExists"
+	condOpNotIpAddress             = "NotIpAddress"
+	condOpNotIpAddressIfExists     = "NotIpAddressIfExists"
+	condOpNumericEquals            = "NumericEquals"
+	condOpNumericNotEquals         = "NumericNotEquals"
+	condOpNumericLessThan          = "NumericLessThan"
+	condOpNumericLessThanEquals    = "NumericLessThanEquals"
+	condOpNumericGreaterThan       = "NumericGreaterThan"
 	condOpNumericGreaterThanEquals = "NumericGreaterThanEquals"
-	condOpDateEquals              = "DateEquals"
-	condOpDateNotEquals           = "DateNotEquals"
-	condOpDateLessThan            = "DateLessThan"
-	condOpDateLessThanEquals      = "DateLessThanEquals"
-	condOpDateGreaterThan         = "DateGreaterThan"
-	condOpDateGreaterThanEquals   = "DateGreaterThanEquals"
+	condOpDateEquals               = "DateEquals"
+	condOpDateNotEquals            = "DateNotEquals"
+	condOpDateLessThan             = "DateLessThan"
+	condOpDateLessThanEquals       = "DateLessThanEquals"
+	condOpDateGreaterThan          = "DateGreaterThan"
+	condOpDateGreaterThanEquals    = "DateGreaterThanEquals"
 
 	setQualForAnyValue  = "ForAnyValue"
 	setQualForAllValues = "ForAllValues"
@@ -88,7 +88,7 @@ func conditionApplies(raw json.RawMessage, keys map[string]string) conditionOutc
 			}
 			actual, present := keys[key]
 			if setQual != "" {
-				if !setOperatorMatches(setQual, baseOp, actual, present, expected) {
+				if !setOperatorMatches(setQual, baseOp, key, actual, present, expected) {
 					return condNoMatch
 				}
 				continue
@@ -260,13 +260,53 @@ func operatorMatches(op, actual string, present bool, expected stringOrSlice) (m
 	}
 }
 
-func setOperatorMatches(setQual, baseOp, actual string, present bool, expected stringOrSlice) bool {
-	// Lab keys are single-valued; treat a present key as a one-element set.
-	// AWS: ForAllValues with missing key is vacuously true; ForAnyValue is false.
+// multiValueSep joins elements of a multi-valued request condition key.
+// A value equal to multiValueSep alone is a present empty list.
+const multiValueSep = "\x1f"
+
+// FormatMultiValueConditionKey encodes values for ConditionKeys.
+// An empty slice is a present empty set: ForAnyValue does not match, and
+// ForAllValues is vacuously true. A single value is stored as itself.
+func FormatMultiValueConditionKey(values []string) string {
+	if len(values) == 0 {
+		return multiValueSep
+	}
+	if len(values) == 1 {
+		return values[0]
+	}
+	return strings.Join(values, multiValueSep)
+}
+
+func requestConditionValues(key, actual string) []string {
+	// Only keys this process encodes with FormatMultiValueConditionKey are split.
+	// Caller-supplied values stay one element so a separator byte cannot widen a match.
+	if key != "kms:ResourceAliases" {
+		return []string{actual}
+	}
+	if actual == multiValueSep {
+		return nil
+	}
+	if !strings.Contains(actual, multiValueSep) {
+		return []string{actual}
+	}
+	parts := strings.Split(actual, multiValueSep)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func setOperatorMatches(setQual, baseOp, key, actual string, present bool, expected stringOrSlice) bool {
+	// A missing key: ForAllValues is vacuously true; ForAnyValue is false.
+	// A present value is one element unless FormatMultiValueConditionKey joined several.
+	// The separator alone is a present empty list, and only for an encoded key.
 	if !present {
 		return setQual == setQualForAllValues
 	}
-	requestVals := []string{actual}
+	requestVals := requestConditionValues(key, actual)
 	switch setQual {
 	case setQualForAnyValue:
 		for _, rv := range requestVals {

@@ -15,7 +15,7 @@ Lab-complete EventBridge core: default and custom event buses, rules, targets, a
 | Pattern | Content-based match on `source`, `detail-type`, and nested `detail`: exact/OR lists, `prefix`, `suffix`, `exists`, `anything-but` (value, list, or prefix/suffix), `numeric`, `equals-ignore-case`. Unsupported operators rejected at `PutRule` |
 | Targets | SQS, Lambda (async invoke), SNS, CloudWatch Logs, Kinesis, Step Functions via RoleArn **or** destination resource policy (`events.amazonaws.com` / account root + SourceArn). Empty policy skips delivery (fail-closed). Failed deliveries may SendMessage to the target DeadLetterConfig SQS; outcomes are recorded in lab store delivery history (no public list API) |
 | Input | Constant `Input` overrides the envelope. Else lab `InputTransformer` (`InputPathsMap` + `InputTemplate` with `<var>` placeholders). Else lab `InputPath` JSONPath subset (`$.a.b`, hyphenated keys). InputTransformer cannot combine with Input/InputPath |
-| Bus policy | `PutPermission` / `RemovePermission` maintain bus `Policy`. `PutEvents` uses identity **or** bus policy (same account) and identity **and** bus policy (cross-account ARN). `EventBusName` may be a bus ARN |
+| Bus policy | `PutPermission` / `RemovePermission` maintain bus `Policy`. `PutEvents` uses identity **or** bus policy (same account) and identity **and** bus policy (cross-account ARN). `DescribeRule` and `ListTargetsByRule` accept a rule name or rule ARN and use that same dual-eval when the caller is not the bus owner (request resource is the rule ARN, policy document is the bus policy). A write that would store `Principal` `*` or `{"AWS":"*"}` without an account-limiting condition returns `PublicPolicyException`. `EventBusName` may be a bus ARN |
 | Tags | `ListTagsForResource`, `TagResource`, `UntagResource` |
 
 Bus, rule, and target metadata live in SQLite.
@@ -25,6 +25,10 @@ Bus, rule, and target metadata live in SQLite.
 EventBridge control-plane APIs use identity `EvaluateFull` on bus and rule ARNs.
 
 `PutEvents` uses dataplane dual-eval against the bus resource policy (`EvaluateResourceAccess`). Cross-account PutEvents requires a bus ARN in `EventBusName` and a bus policy Allow for the caller.
+
+`DescribeRule` and `ListTargetsByRule` keep identity-only authorization for the bus owner. A caller in another account must pass identity and bus-policy checks for `events:DescribeRule` or `events:ListTargetsByRule` on the rule ARN. A policy resource that names the bus ARN covers rules on that bus. Denial is `AccessDeniedException` and does not confirm that a foreign rule exists. A missing rule after an allow is `ResourceNotFoundException`. `aws:SourceAccount` on that check is the caller account.
+
+`PutEventBusPolicy` and `PutPermission` reject an Allow statement whose principal is `*` or `{"AWS":"*"}` unless that statement conditions `aws:PrincipalAccount`, `aws:SourceAccount`, or `ArnLike` / `ArnEquals` on `aws:SourceArn` or `aws:PrincipalArn` with a 12-digit account id or an account-scoped ARN. The check runs on write. A policy already stored without that condition still evaluates.
 
 `PutTargets` with `RoleArn` requires `iam:PassRole` on the role and role trust must Allow `sts:AssumeRole` for `events.amazonaws.com` (`CheckPassRole` at PutTargets). At delivery time the lab mints a temporary role session and requires the role identity policies to Allow the target action. Same-account RoleArn-only delivery remains the lab path; foreign SQS/Lambda/SNS/Logs/Kinesis/SFN targets require RoleArn session Allow **and** destination resource policy.
 

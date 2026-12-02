@@ -118,6 +118,11 @@ func (s *Server) handleIAM(
 		}
 		keyID, secret, createErr := s.store.CreateUserAccessKey(accountID, userName)
 		if createErr != nil {
+			if errors.Is(createErr, store.ErrAccessKeyLimit) {
+				s.writeAWSError(w, requestID, http.StatusConflict, "LimitExceeded",
+					createErr.Error(), readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+				return
+			}
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
 				"Unable to create access key.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
 			return

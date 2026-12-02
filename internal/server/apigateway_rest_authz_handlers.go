@@ -259,12 +259,16 @@ func (s *Server) apigwRESTCreateUsagePlan(
 			err.Error(), readOnly, eventID, verified)
 		return
 	}
+	throttle, quota, ok := s.parseRestUsagePlanLimitFields(w, r, body, requestID, eventID, verified, readOnly, params)
+	if !ok {
+		return
+	}
 	if !s.authorize(verified, catalog.ActionAPIGatewayCreateUsagePlan, "*") {
 		s.writeAPIGatewayError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
 			"User is not authorized to perform apigateway:CreateUsagePlan.", readOnly, eventID, verified)
 		return
 	}
-	plan, err := s.store.CreateRestUsagePlan(verified.AccountID, name, desc, stages)
+	plan, err := s.store.CreateRestUsagePlan(verified.AccountID, name, desc, stages, throttle, quota)
 	if errors.Is(err, store.ErrAPIGatewayNotFound) {
 		s.writeAPIGatewayError(w, r, body, requestID, http.StatusNotFound, "NotFoundException",
 			"Invalid API or stage identifier specified", readOnly, eventID, verified)
@@ -283,6 +287,132 @@ func (s *Server) apigwRESTCreateUsagePlan(
 	payload, _ := apigw.UsagePlanJSON(plan)
 	s.writeAPIGatewayOK(w, payload)
 	s.writeSuccessAudit(r, requestID, eventID, verified, apiGatewayEventSource, "CreateUsagePlan", readOnly)
+}
+
+func (s *Server) apigwRESTUpdateUsagePlan(
+	w http.ResponseWriter, r *http.Request, body []byte, requestID, eventID string,
+	verified *authn.Verified, readOnly bool, params map[string]any,
+) {
+	planID := paramString(params, "usagePlanId", "UsagePlanId")
+	if !s.authorize(verified, catalog.ActionAPIGatewayUpdateUsagePlan, "*") {
+		s.writeAPIGatewayError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+			"User is not authorized to perform apigateway:UpdateUsagePlan.", readOnly, eventID, verified)
+		return
+	}
+	var throttle *store.RestUsagePlanThrottle
+	var quota *store.RestUsagePlanQuota
+	if raw, ok := paramPresent(params, "patchOperations", "PatchOperations"); ok {
+		cur, err := s.store.GetRestUsagePlan(verified.AccountID, planID)
+		if errors.Is(err, store.ErrAPIGatewayNotFound) {
+			s.writeAPIGatewayError(w, r, body, requestID, http.StatusNotFound, "NotFoundException",
+				"Invalid Usage Plan ID specified", readOnly, eventID, verified)
+			return
+		}
+		if err != nil {
+			s.writeAPIGatewayError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+				"Unable to update usage plan.", readOnly, eventID, verified)
+			return
+		}
+		throttle, quota, err = store.ApplyRestUsagePlanPatches(cur, raw)
+		if err != nil {
+			s.writeAPIGatewayError(w, r, body, requestID, http.StatusBadRequest, "BadRequestException",
+				err.Error(), readOnly, eventID, verified)
+			return
+		}
+	} else {
+		var ok bool
+		throttle, quota, ok = s.parseRestUsagePlanLimitUpdates(w, r, body, requestID, eventID, verified, readOnly, params)
+		if !ok {
+			return
+		}
+		if throttle == nil && quota == nil {
+			s.writeAPIGatewayError(w, r, body, requestID, http.StatusBadRequest, "BadRequestException",
+				"throttle or quota is required", readOnly, eventID, verified)
+			return
+		}
+	}
+	plan, err := s.store.UpdateRestUsagePlanLimits(verified.AccountID, planID, throttle, quota)
+	if errors.Is(err, store.ErrAPIGatewayNotFound) {
+		s.writeAPIGatewayError(w, r, body, requestID, http.StatusNotFound, "NotFoundException",
+			"Invalid Usage Plan ID specified", readOnly, eventID, verified)
+		return
+	}
+	if errors.Is(err, store.ErrAPIGatewayBadRequest) {
+		s.writeAPIGatewayError(w, r, body, requestID, http.StatusBadRequest, "BadRequestException",
+			err.Error(), readOnly, eventID, verified)
+		return
+	}
+	if err != nil {
+		s.writeAPIGatewayError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to update usage plan.", readOnly, eventID, verified)
+		return
+	}
+	payload, _ := apigw.UsagePlanJSON(plan)
+	s.writeAPIGatewayOK(w, payload)
+	s.writeSuccessAudit(r, requestID, eventID, verified, apiGatewayEventSource, "UpdateUsagePlan", readOnly)
+}
+
+func (s *Server) parseRestUsagePlanLimitFields(
+	w http.ResponseWriter, r *http.Request, body []byte, requestID, eventID string,
+	verified *authn.Verified, readOnly bool, params map[string]any,
+) (store.RestUsagePlanThrottle, store.RestUsagePlanQuota, bool) {
+	var throttle store.RestUsagePlanThrottle
+	var quota store.RestUsagePlanQuota
+	if raw, ok := paramPresent(params, "throttle", "Throttle"); ok {
+		parsed, err := store.ParseRestUsagePlanThrottle(raw)
+		if err != nil {
+			s.writeAPIGatewayError(w, r, body, requestID, http.StatusBadRequest, "BadRequestException",
+				err.Error(), readOnly, eventID, verified)
+			return store.RestUsagePlanThrottle{}, store.RestUsagePlanQuota{}, false
+		}
+		throttle = parsed
+	}
+	if raw, ok := paramPresent(params, "quota", "Quota"); ok {
+		parsed, err := store.ParseRestUsagePlanQuota(raw)
+		if err != nil {
+			s.writeAPIGatewayError(w, r, body, requestID, http.StatusBadRequest, "BadRequestException",
+				err.Error(), readOnly, eventID, verified)
+			return store.RestUsagePlanThrottle{}, store.RestUsagePlanQuota{}, false
+		}
+		quota = parsed
+	}
+	return throttle, quota, true
+}
+
+func (s *Server) parseRestUsagePlanLimitUpdates(
+	w http.ResponseWriter, r *http.Request, body []byte, requestID, eventID string,
+	verified *authn.Verified, readOnly bool, params map[string]any,
+) (*store.RestUsagePlanThrottle, *store.RestUsagePlanQuota, bool) {
+	var throttle *store.RestUsagePlanThrottle
+	var quota *store.RestUsagePlanQuota
+	if raw, ok := paramPresent(params, "throttle", "Throttle"); ok {
+		parsed, err := store.ParseRestUsagePlanThrottle(raw)
+		if err != nil {
+			s.writeAPIGatewayError(w, r, body, requestID, http.StatusBadRequest, "BadRequestException",
+				err.Error(), readOnly, eventID, verified)
+			return nil, nil, false
+		}
+		throttle = &parsed
+	}
+	if raw, ok := paramPresent(params, "quota", "Quota"); ok {
+		parsed, err := store.ParseRestUsagePlanQuota(raw)
+		if err != nil {
+			s.writeAPIGatewayError(w, r, body, requestID, http.StatusBadRequest, "BadRequestException",
+				err.Error(), readOnly, eventID, verified)
+			return nil, nil, false
+		}
+		quota = &parsed
+	}
+	return throttle, quota, true
+}
+
+func paramPresent(params map[string]any, keys ...string) (any, bool) {
+	for _, k := range keys {
+		if v, ok := params[k]; ok {
+			return v, true
+		}
+	}
+	return nil, false
 }
 
 func (s *Server) apigwRESTGetUsagePlan(

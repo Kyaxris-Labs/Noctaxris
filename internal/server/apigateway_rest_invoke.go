@@ -153,8 +153,17 @@ func (s *Server) handleRestAPIInvoke(w http.ResponseWriter, r *http.Request, bod
 		}
 	}
 	if requiresKey {
-		if !s.store.ValidateRestAPIKeyForStage(accountID, apiID, stage, r.Header.Get("x-api-key")) {
-			http.Error(w, "Forbidden", http.StatusForbidden)
+		err := s.store.ConsumeRestAPIKeyUsage(accountID, apiID, stage, r.Header.Get("x-api-key"), s.now())
+		if errors.Is(err, store.ErrAPIGatewayLimitExceeded) {
+			writeRestInvokeJSON(w, http.StatusTooManyRequests, `{"message":"Limit Exceeded"}`)
+			return
+		}
+		if err != nil {
+			if errors.Is(err, store.ErrAPIGatewayNotFound) {
+				writeRestInvokeJSON(w, http.StatusForbidden, `{"message":"Forbidden"}`)
+				return
+			}
+			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 	}
@@ -277,6 +286,12 @@ func (s *Server) handleRestAPIInvoke(w http.ResponseWriter, r *http.Request, bod
 	}
 	writeHTTPAPIProxyResponse(w, result)
 	s.writeSuccessAudit(r, requestID, eventID, verified, apiGatewayEventSource, "Invoke", readOnly)
+}
+
+func writeRestInvokeJSON(w http.ResponseWriter, status int, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body))
 }
 
 func writeRestAPIMockResponse(w http.ResponseWriter, in store.RestIntegration) {

@@ -3,11 +3,15 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/authz"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/identity"
 )
+
+// eventBusAccountID matches a 12-digit account id that is not part of a longer digit run.
+var eventBusAccountID = regexp.MustCompile(`(?:^|[^0-9])[0-9]{12}(?:[^0-9]|$)`)
 
 // ParseEventBusARN parses arn:aws:events:region:account:event-bus/NAME.
 func ParseEventBusARN(arn string) (region, accountID, busName string, ok bool) {
@@ -54,6 +58,9 @@ func (s *Store) PutEventBusPolicy(accountID, busName, policyJSON string) error {
 	policyJSON = strings.TrimSpace(policyJSON)
 	if policyJSON != "" && !json.Valid([]byte(policyJSON)) {
 		return fmt.Errorf("put event bus policy: invalid json")
+	}
+	if eventBusPolicyGrantsPublicAccess(policyJSON) {
+		return ErrEventBusPublicPolicy
 	}
 	_, err := s.db.Exec(
 		`UPDATE event_buses SET policy_json = ? WHERE account_id = ? AND bus_name = ?`,
@@ -186,4 +193,292 @@ func (s *Store) RemoveEventBusPermission(accountID, busName, statementID string)
 		return err
 	}
 	return s.PutEventBusPolicy(accountID, busName, string(raw))
+}
+
+// EventRuleRef is a rule located by name or rule ARN.
+type EventRuleRef struct {
+	AccountID string
+	Region    string
+	BusName   string
+	RuleName  string
+}
+
+// ParseEventRuleARN parses arn:aws:events:region:account:rule/name
+// and arn:aws:events:region:account:rule/bus/name.
+func ParseEventRuleARN(arn string) (region, accountID, busName, ruleName string, ok bool) {
+	arn = strings.TrimSpace(arn)
+	parts := strings.Split(arn, ":")
+	if len(parts) < 6 || parts[0] != "arn" || parts[2] != "events" || parts[4] == "" {
+		return "", "", "", "", false
+	}
+	resource := strings.Join(parts[5:], ":")
+	if !strings.HasPrefix(resource, "rule/") {
+		return "", "", "", "", false
+	}
+	rest := strings.TrimPrefix(resource, "rule/")
+	segs := strings.Split(rest, "/")
+	switch len(segs) {
+	case 1:
+		if segs[0] == "" {
+			return "", "", "", "", false
+		}
+		return parts[3], parts[4], DefaultEventBusName, segs[0], true
+	case 2:
+		if segs[0] == "" || segs[1] == "" {
+			return "", "", "", "", false
+		}
+		return parts[3], parts[4], segs[0], segs[1], true
+	default:
+		return "", "", "", "", false
+	}
+}
+
+// ResolveEventRuleRef resolves a rule name or rule ARN plus an optional bus name or bus ARN.
+// Bare names use callerAccountID. A rule ARN and EventBusName that name different owners or buses is an error.
+func ResolveEventRuleRef(callerAccountID, callerRegion, nameOrARN, busNameOrARN string) (EventRuleRef, error) {
+	nameOrARN = strings.TrimSpace(nameOrARN)
+	if nameOrARN == "" {
+		return EventRuleRef{}, fmt.Errorf("rule name is required")
+	}
+	if callerRegion == "" {
+		callerRegion = DefaultEventsRegion
+	}
+	if strings.HasPrefix(nameOrARN, "arn:") {
+		region, accountID, busName, ruleName, ok := ParseEventRuleARN(nameOrARN)
+		if !ok {
+			return EventRuleRef{}, fmt.Errorf("rule ARN is invalid")
+		}
+		if region == "" {
+			region = callerRegion
+		}
+		if strings.TrimSpace(busNameOrARN) != "" {
+			owner, resolvedBus, busOK := ResolveEventBusRef(accountID, busNameOrARN)
+			if !busOK || owner != accountID || normalizeEventBusName(resolvedBus) != normalizeEventBusName(busName) {
+				return EventRuleRef{}, fmt.Errorf("EventBusName does not match the rule ARN")
+			}
+		}
+		return EventRuleRef{
+			AccountID: accountID,
+			Region:    region,
+			BusName:   busName,
+			RuleName:  ruleName,
+		}, nil
+	}
+	owner, busName, ok := ResolveEventBusRef(callerAccountID, busNameOrARN)
+	if !ok {
+		return EventRuleRef{}, fmt.Errorf("EventBusName is invalid")
+	}
+	region := callerRegion
+	if busRegion, _, _, parsed := ParseEventBusARN(strings.TrimSpace(busNameOrARN)); parsed && busRegion != "" {
+		region = busRegion
+	}
+	return EventRuleRef{
+		AccountID: owner,
+		Region:    region,
+		BusName:   busName,
+		RuleName:  nameOrARN,
+	}, nil
+}
+
+// eventBusPolicyGrantsPublicAccess reports whether any Allow statement uses
+// Principal "*" or {"AWS":"*"} without an account-limiting condition.
+// Empty documents are not public. Invalid JSON is not public here; the caller rejects it first.
+func eventBusPolicyGrantsPublicAccess(policyJSON string) bool {
+	policyJSON = strings.TrimSpace(policyJSON)
+	if policyJSON == "" {
+		return false
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(policyJSON), &doc); err != nil {
+		return false
+	}
+	for _, stmt := range eventBusPolicyStatements(doc["Statement"]) {
+		if eventBusStatementIsPublicAllow(stmt) {
+			return true
+		}
+	}
+	return false
+}
+
+func eventBusPolicyStatements(raw any) []map[string]any {
+	switch stmts := raw.(type) {
+	case map[string]any:
+		return []map[string]any{stmts}
+	case []any:
+		out := make([]map[string]any, 0, len(stmts))
+		for _, item := range stmts {
+			m, ok := item.(map[string]any)
+			if ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func eventBusStatementIsPublicAllow(stmt map[string]any) bool {
+	effect, _ := stmt["Effect"].(string)
+	if !strings.EqualFold(strings.TrimSpace(effect), "Allow") {
+		return false
+	}
+	if !eventBusPrincipalIsWildcard(stmt["Principal"]) {
+		return false
+	}
+	return !eventBusConditionLimitsAccount(stmt["Condition"])
+}
+
+func eventBusPrincipalIsWildcard(principal any) bool {
+	switch p := principal.(type) {
+	case string:
+		return strings.TrimSpace(p) == "*"
+	case map[string]any:
+		return eventBusAWSPrincipalIsWildcard(p["AWS"]) || eventBusAWSPrincipalIsWildcard(p["Federated"])
+	default:
+		return false
+	}
+}
+
+func eventBusAWSPrincipalIsWildcard(raw any) bool {
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v) == "*"
+	case []any:
+		for _, item := range v {
+			s, ok := item.(string)
+			if ok && strings.TrimSpace(s) == "*" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func eventBusConditionLimitsAccount(raw any) bool {
+	block, ok := raw.(map[string]any)
+	if !ok || len(block) == 0 {
+		return false
+	}
+	for op, payload := range block {
+		kv, ok := payload.(map[string]any)
+		if !ok {
+			continue
+		}
+		base := eventBusConditionOperatorBase(op)
+		for key, value := range kv {
+			switch key {
+			case "aws:PrincipalAccount", "aws:SourceAccount":
+				if base != "StringEquals" {
+					continue
+				}
+				if eventBusConditionValuesExactAccount(value) {
+					return true
+				}
+			case "aws:SourceArn", "aws:PrincipalArn":
+				if base != "ArnLike" && base != "ArnEquals" {
+					continue
+				}
+				if eventBusConditionValuesLimitAccount(value) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func eventBusConditionOperatorBase(op string) string {
+	op = strings.TrimSpace(op)
+	switch {
+	case strings.HasPrefix(op, "ForAnyValue:"):
+		op = strings.TrimPrefix(op, "ForAnyValue:")
+	case strings.HasPrefix(op, "ForAllValues:"):
+		op = strings.TrimPrefix(op, "ForAllValues:")
+	}
+	return op
+}
+
+func eventBusConditionValuesExactAccount(raw any) bool {
+	vals := eventBusConditionStrings(raw)
+	if len(vals) == 0 {
+		return false
+	}
+	for _, v := range vals {
+		if !eventBusExactAccountID(v) {
+			return false
+		}
+	}
+	return true
+}
+
+func eventBusExactAccountID(v string) bool {
+	if len(v) != 12 {
+		return false
+	}
+	for _, c := range v {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func eventBusConditionValuesLimitAccount(raw any) bool {
+	vals := eventBusConditionStrings(raw)
+	if len(vals) == 0 {
+		return false
+	}
+	for _, v := range vals {
+		if !eventBusValueLimitsAccount(v) {
+			return false
+		}
+	}
+	return true
+}
+
+func eventBusConditionStrings(raw any) []string {
+	switch v := raw.(type) {
+	case string:
+		return []string{v}
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil
+			}
+			out = append(out, s)
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func eventBusValueLimitsAccount(v string) bool {
+	if eventBusAccountID.MatchString(v) {
+		return true
+	}
+	return eventBusAccountScopedARN(v)
+}
+
+func eventBusAccountScopedARN(v string) bool {
+	if !strings.HasPrefix(v, "arn:") {
+		return false
+	}
+	parts := strings.SplitN(v, ":", 6)
+	if len(parts) < 6 {
+		return false
+	}
+	acct := parts[4]
+	if len(acct) != 12 {
+		return false
+	}
+	for _, c := range acct {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }

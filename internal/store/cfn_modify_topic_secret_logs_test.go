@@ -115,7 +115,10 @@ func TestModifyCFNSNSTopicSecretLogGroupEventBus(t *testing.T) {
 		"Policy": map[string]any{
 			"Version": "2012-10-17",
 			"Statement": []any{
-				map[string]any{"Effect": "Allow", "Principal": "*", "Action": "events:PutEvents", "Resource": "*"},
+				map[string]any{
+					"Effect": "Allow", "Principal": "*", "Action": "events:PutEvents", "Resource": "*",
+					"Condition": map[string]any{"StringEquals": map[string]any{"aws:SourceAccount": "123456789012"}},
+				},
 			},
 		},
 	}); err != nil {

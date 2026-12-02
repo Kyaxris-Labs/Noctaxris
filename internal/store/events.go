@@ -46,6 +46,9 @@ var (
 	ErrNoSuchEventRule             = errors.New("ResourceNotFoundException")
 	ErrNoSuchEventTarget           = errors.New("ResourceNotFoundException")
 	ErrNoSuchEventEntry            = errors.New("EventNotFound")
+	// ErrEventBusPublicPolicy is a bus policy write that would allow Principal "*"
+	// without an account-limiting condition. Reads of an already stored policy are unchanged.
+	ErrEventBusPublicPolicy = errors.New("PublicPolicyException")
 	// ErrEventTargetRoleArnRequired is retained for API stability. PutTargets no longer
 	// requires RoleArn for Logs/Kinesis/SFN; delivery uses RoleArn or resource policy.
 	ErrEventTargetRoleArnRequired = errors.New("ValidationException: RoleArn is required for this target type")
@@ -73,16 +76,16 @@ type EventRule struct {
 
 // EventTarget is a rule target row.
 type EventTarget struct {
-	AccountID              string
-	BusName                string
-	RuleName               string
-	ID                     string
-	ARN                    string
-	RoleARN                string
-	Input                  string
-	InputPath              string
-	InputTransformerJSON   string
-	DeadLetterARN          string
+	AccountID            string
+	BusName              string
+	RuleName             string
+	ID                   string
+	ARN                  string
+	RoleARN              string
+	Input                string
+	InputPath            string
+	InputTransformerJSON string
+	DeadLetterARN        string
 }
 
 // EventTargetInput is the PutTargets input shape.

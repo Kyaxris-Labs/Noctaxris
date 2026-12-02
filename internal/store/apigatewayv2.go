@@ -13,9 +13,10 @@ import (
 )
 
 var (
-	ErrAPIGatewayNotFound   = errors.New("NotFoundException")
-	ErrAPIGatewayBadRequest = errors.New("BadRequestException")
-	ErrAPIGatewayConflict   = errors.New("ConflictException")
+	ErrAPIGatewayNotFound      = errors.New("NotFoundException")
+	ErrAPIGatewayBadRequest    = errors.New("BadRequestException")
+	ErrAPIGatewayConflict      = errors.New("ConflictException")
+	ErrAPIGatewayLimitExceeded = errors.New("Limit Exceeded")
 )
 
 const DefaultAPIGatewayRegion = "us-east-1"

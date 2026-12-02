@@ -266,6 +266,84 @@ func TestEvaluateBoolAndStringNotLike(t *testing.T) {
 	}
 }
 
+func TestResourceAliasesMultiValueCondition(t *testing.T) {
+	aliasCond := []string{`{
+		"Version":"2012-10-17",
+		"Statement":[{
+			"Effect":"Allow",
+			"Action":"kms:DescribeKey",
+			"Resource":"*",
+			"Condition":{"ForAnyValue:StringLike":{"kms:ResourceAliases":"alias/floor-*"}}
+		}]
+	}`}
+	ctx := RequestContext{
+		Principal: testUserPrincipal(),
+		Action:    "kms:DescribeKey",
+		Resource:  "arn:aws:kms:us-east-1:000000000001:key/example",
+		ConditionKeys: map[string]string{
+			"kms:ResourceAliases": FormatMultiValueConditionKey([]string{"alias/aaa-kept", "alias/floor-scanner"}),
+		},
+	}
+	if Evaluate(ctx, aliasCond) != Allow {
+		t.Fatal("ForAnyValue must match one alias in the list")
+	}
+	ctx.ConditionKeys["kms:ResourceAliases"] = FormatMultiValueConditionKey([]string{"alias/other"})
+	if Evaluate(ctx, aliasCond) != Deny {
+		t.Fatal("ForAnyValue must not match a different alias")
+	}
+	ctx.ConditionKeys["kms:ResourceAliases"] = FormatMultiValueConditionKey(nil)
+	if Evaluate(ctx, aliasCond) != Deny {
+		t.Fatal("empty alias list must not match ForAnyValue")
+	}
+	delete(ctx.ConditionKeys, "kms:ResourceAliases")
+	if Evaluate(ctx, aliasCond) != Deny {
+		t.Fatal("missing kms:ResourceAliases must not match ForAnyValue")
+	}
+
+	plain := []string{`{
+		"Version":"2012-10-17",
+		"Statement":[{"Effect":"Allow","Action":"kms:DescribeKey","Resource":"*"}]
+	}`}
+	ctx.ConditionKeys["kms:ResourceAliases"] = FormatMultiValueConditionKey(nil)
+	if Evaluate(ctx, plain) != Allow {
+		t.Fatal("a policy that does not mention the key must still Allow")
+	}
+
+	// A caller-supplied value must stay one element. Splitting it would let
+	// ForAnyValue match the second piece and ForAllValues treat a lone separator as empty.
+	splitDocs := []string{`{
+		"Version":"2012-10-17",
+		"Statement":[{
+			"Effect":"Allow",
+			"Action":"s3:GetObject",
+			"Resource":"*",
+			"Condition":{"ForAnyValue:StringEquals":{"aws:username":"admin"}}
+		}]
+	}`}
+	ctx = RequestContext{
+		Principal:     testUserPrincipal(),
+		Action:        "s3:GetObject",
+		Resource:      "*",
+		ConditionKeys: map[string]string{"aws:username": "user\x1fadmin"},
+	}
+	if Evaluate(ctx, splitDocs) != Deny {
+		t.Fatal("a separator inside a caller value must not become a second match")
+	}
+	allDocs := []string{`{
+		"Version":"2012-10-17",
+		"Statement":[{
+			"Effect":"Allow",
+			"Action":"s3:GetObject",
+			"Resource":"*",
+			"Condition":{"ForAllValues:StringEquals":{"aws:username":"admin"}}
+		}]
+	}`}
+	ctx.ConditionKeys["aws:username"] = "\x1f"
+	if Evaluate(ctx, allDocs) != Deny {
+		t.Fatal("a lone separator must not make ForAllValues vacuously true")
+	}
+}
+
 func TestEvaluateForAnyValueStringLike(t *testing.T) {
 	docs := []string{`{
 		"Version":"2012-10-17",

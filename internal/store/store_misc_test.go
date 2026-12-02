@@ -975,7 +975,11 @@ func TestEventBusPolicyResolveAndEvaluate(t *testing.T) {
 	if err := st.PutEventBusPolicy(account, "pol-bus", `{not-json`); err == nil {
 		t.Fatal("invalid json must fail")
 	}
-	pol := `{"Version":"2012-10-17","Statement":[{"Sid":"AllowPut","Effect":"Allow","Principal":{"AWS":"*"},"Action":"events:PutEvents","Resource":"*"}]}`
+	public := `{"Version":"2012-10-17","Statement":[{"Sid":"AllowPut","Effect":"Allow","Principal":{"AWS":"*"},"Action":"events:PutEvents","Resource":"*"}]}`
+	if !errors.Is(st.PutEventBusPolicy(account, "pol-bus", public), store.ErrEventBusPublicPolicy) {
+		t.Fatal("wildcard principal without an account condition must be PublicPolicyException")
+	}
+	pol := `{"Version":"2012-10-17","Statement":[{"Sid":"AllowPut","Effect":"Allow","Principal":{"AWS":"*"},"Action":"events:PutEvents","Resource":"*","Condition":{"StringEquals":{"aws:SourceAccount":"000000000001"}}}]}`
 	if err := st.PutEventBusPolicy(account, "pol-bus", pol); err != nil {
 		t.Fatal(err)
 	}
@@ -989,6 +993,16 @@ func TestEventBusPolicyResolveAndEvaluate(t *testing.T) {
 		bus,
 		"us-east-1",
 		nil,
+	)
+	if dec != authz.Deny {
+		t.Fatalf("missing source account want deny, got %+v", dec)
+	}
+	dec = store.EvaluateEventBusPutEvents(
+		identity.AnonymousPrincipal(account),
+		nil,
+		bus,
+		"us-east-1",
+		map[string]string{"aws:SourceAccount": account},
 	)
 	if dec != authz.Allow {
 		t.Fatalf("want allow, got %+v", dec)

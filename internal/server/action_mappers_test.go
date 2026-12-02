@@ -297,6 +297,12 @@ func TestActionMapperCoverage(t *testing.T) {
 			t.Fatalf("apiGatewayRESTAction(%q) empty", "DeleteUsagePlanKey")
 		}
 	}
+	{
+		got := apiGatewayRESTAction("UpdateUsagePlan")
+		if got == "" {
+			t.Fatalf("apiGatewayRESTAction(%q) empty", "UpdateUsagePlan")
+		}
+	}
 	if got := appconfigAction(passthrough); !strings.Contains(got, ":") && got != passthrough {
 		// some mappers prefix; just ensure call succeeds
 		_ = got

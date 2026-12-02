@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS apigw_usage_plans (
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
+  throttle_rate REAL NOT NULL DEFAULT 0,
+  throttle_burst INTEGER NOT NULL DEFAULT 0,
+  quota_limit INTEGER NOT NULL DEFAULT 0,
+  quota_period TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (account_id, usage_plan_id)
 );
 CREATE TABLE IF NOT EXISTS apigw_usage_plan_stages (
@@ -61,11 +65,30 @@ CREATE TABLE IF NOT EXISTS apigw_usage_plan_keys (
   api_key_id TEXT NOT NULL,
   PRIMARY KEY (account_id, usage_plan_id, api_key_id)
 );
+CREATE TABLE IF NOT EXISTS apigw_usage_counters (
+  account_id TEXT NOT NULL,
+  api_key_id TEXT NOT NULL,
+  usage_plan_id TEXT NOT NULL,
+  counter_kind TEXT NOT NULL,
+  window_start INTEGER NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  tokens_micro INTEGER NOT NULL DEFAULT 0,
+  updated_ns INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account_id, api_key_id, usage_plan_id, counter_kind, window_start)
+);
 `
 
 func ensureAPIGatewayRESTAuthzSchema(db *sql.DB) error {
 	if _, err := db.Exec(apiGatewayRESTAuthzSchema); err != nil {
 		return fmt.Errorf("ensure apigateway rest authz schema: %w", err)
+	}
+	if err := execMigrateStmts(db, []string{
+		`ALTER TABLE apigw_usage_plans ADD COLUMN throttle_rate REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE apigw_usage_plans ADD COLUMN throttle_burst INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE apigw_usage_plans ADD COLUMN quota_limit INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE apigw_usage_plans ADD COLUMN quota_period TEXT NOT NULL DEFAULT ''`,
+	}); err != nil {
+		return fmt.Errorf("ensure apigateway rest usage plan columns: %w", err)
 	}
 	return nil
 }
@@ -101,6 +124,20 @@ type RestAPIKey struct {
 	CreatedAt int64
 }
 
+// RestUsagePlanThrottle is the steady rate (requests per second) and burst capacity.
+// A zero rate and zero burst mean the plan does not throttle.
+type RestUsagePlanThrottle struct {
+	RateLimit  float64
+	BurstLimit int
+}
+
+// RestUsagePlanQuota is a calendar quota. Period is DAY, WEEK, or MONTH.
+// A zero limit means the plan does not quota.
+type RestUsagePlanQuota struct {
+	Limit  int
+	Period string
+}
+
 // RestUsagePlan is a usage plan with associated API stages.
 type RestUsagePlan struct {
 	ID          string
@@ -108,7 +145,11 @@ type RestUsagePlan struct {
 	Description string
 	CreatedAt   int64
 	APIStages   []RestUsagePlanStage
+	Throttle    RestUsagePlanThrottle
+	Quota       RestUsagePlanQuota
 }
+
+const restUsagePlanColumns = `usage_plan_id, name, description, created_at, throttle_rate, throttle_burst, quota_limit, quota_period`
 
 // RestUsagePlanStage binds a usage plan to an API stage.
 type RestUsagePlanStage struct {
@@ -339,16 +380,27 @@ func (s *Store) DeleteRestAPIKey(accountID, apiKeyID string) error {
 	if n == 0 {
 		return ErrAPIGatewayNotFound
 	}
-	_, _ = tx.Exec(`DELETE FROM apigw_usage_plan_keys WHERE account_id = ? AND api_key_id = ?`, accountID, apiKeyID)
+	if _, err := tx.Exec(`DELETE FROM apigw_usage_plan_keys WHERE account_id = ? AND api_key_id = ?`, accountID, apiKeyID); err != nil {
+		return fmt.Errorf("delete api key usage plan links: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM apigw_usage_counters WHERE account_id = ? AND api_key_id = ?`, accountID, apiKeyID); err != nil {
+		return fmt.Errorf("delete api key usage counters: %w", err)
+	}
 	return tx.Commit()
 }
 
-// CreateRestUsagePlan creates a usage plan with optional API stages.
-func (s *Store) CreateRestUsagePlan(accountID, name, description string, stages []RestUsagePlanStage) (RestUsagePlan, error) {
+// CreateRestUsagePlan creates a usage plan with optional API stages, throttle, and quota.
+func (s *Store) CreateRestUsagePlan(accountID, name, description string, stages []RestUsagePlanStage, throttle RestUsagePlanThrottle, quota RestUsagePlanQuota) (RestUsagePlan, error) {
 	name = strings.TrimSpace(name)
 	description = strings.TrimSpace(description)
 	if name == "" {
 		return RestUsagePlan{}, fmt.Errorf("%w: name required", ErrAPIGatewayBadRequest)
+	}
+	if err := throttle.validate(); err != nil {
+		return RestUsagePlan{}, err
+	}
+	if err := quota.validate(); err != nil {
+		return RestUsagePlan{}, err
 	}
 	for _, st := range stages {
 		apiID := strings.TrimSpace(st.APIID)
@@ -371,9 +423,12 @@ func (s *Store) CreateRestUsagePlan(accountID, name, description string, stages 
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(
-		`INSERT INTO apigw_usage_plans (account_id, usage_plan_id, name, description, created_at)
-		 VALUES (?, ?, ?, ?, ?)`,
+		`INSERT INTO apigw_usage_plans (
+		   account_id, usage_plan_id, name, description, created_at,
+		   throttle_rate, throttle_burst, quota_limit, quota_period
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		accountID, id, name, description, now,
+		throttle.RateLimit, throttle.BurstLimit, quota.Limit, quota.Period,
 	); err != nil {
 		return RestUsagePlan{}, fmt.Errorf("create usage plan: %w", err)
 	}
@@ -393,7 +448,19 @@ func (s *Store) CreateRestUsagePlan(accountID, name, description string, stages 
 	if err := tx.Commit(); err != nil {
 		return RestUsagePlan{}, fmt.Errorf("create usage plan commit: %w", err)
 	}
-	return RestUsagePlan{ID: id, Name: name, Description: description, CreatedAt: now, APIStages: normStages}, nil
+	return RestUsagePlan{
+		ID: id, Name: name, Description: description, CreatedAt: now, APIStages: normStages,
+		Throttle: throttle, Quota: quota,
+	}, nil
+}
+
+func scanRestUsagePlan(sc interface{ Scan(...any) error }) (RestUsagePlan, error) {
+	var p RestUsagePlan
+	err := sc.Scan(
+		&p.ID, &p.Name, &p.Description, &p.CreatedAt,
+		&p.Throttle.RateLimit, &p.Throttle.BurstLimit, &p.Quota.Limit, &p.Quota.Period,
+	)
+	return p, err
 }
 
 func (s *Store) loadRestUsagePlanStages(accountID, usagePlanID string) ([]RestUsagePlanStage, error) {
@@ -419,12 +486,11 @@ func (s *Store) loadRestUsagePlanStages(accountID, usagePlanID string) ([]RestUs
 
 // GetRestUsagePlan returns a usage plan.
 func (s *Store) GetRestUsagePlan(accountID, usagePlanID string) (RestUsagePlan, error) {
-	var p RestUsagePlan
-	err := s.db.QueryRow(
-		`SELECT usage_plan_id, name, description, created_at FROM apigw_usage_plans
+	p, err := scanRestUsagePlan(s.db.QueryRow(
+		`SELECT `+restUsagePlanColumns+` FROM apigw_usage_plans
 		 WHERE account_id = ? AND usage_plan_id = ?`,
 		accountID, usagePlanID,
-	).Scan(&p.ID, &p.Name, &p.Description, &p.CreatedAt)
+	))
 	if err == sql.ErrNoRows {
 		return RestUsagePlan{}, ErrAPIGatewayNotFound
 	}
@@ -442,7 +508,7 @@ func (s *Store) GetRestUsagePlan(accountID, usagePlanID string) (RestUsagePlan, 
 // ListRestUsagePlans lists usage plans for an account.
 func (s *Store) ListRestUsagePlans(accountID string) ([]RestUsagePlan, error) {
 	rows, err := s.db.Query(
-		`SELECT usage_plan_id, name, description, created_at FROM apigw_usage_plans
+		`SELECT `+restUsagePlanColumns+` FROM apigw_usage_plans
 		 WHERE account_id = ? ORDER BY name`,
 		accountID,
 	)
@@ -452,8 +518,8 @@ func (s *Store) ListRestUsagePlans(accountID string) ([]RestUsagePlan, error) {
 	defer rows.Close()
 	var out []RestUsagePlan
 	for rows.Next() {
-		var p RestUsagePlan
-		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.CreatedAt); err != nil {
+		p, err := scanRestUsagePlan(rows)
+		if err != nil {
 			return nil, fmt.Errorf("list usage plans scan: %w", err)
 		}
 		stages, err := s.loadRestUsagePlanStages(accountID, p.ID)
@@ -481,8 +547,15 @@ func (s *Store) DeleteRestUsagePlan(accountID, usagePlanID string) error {
 	if n == 0 {
 		return ErrAPIGatewayNotFound
 	}
-	_, _ = tx.Exec(`DELETE FROM apigw_usage_plan_stages WHERE account_id = ? AND usage_plan_id = ?`, accountID, usagePlanID)
-	_, _ = tx.Exec(`DELETE FROM apigw_usage_plan_keys WHERE account_id = ? AND usage_plan_id = ?`, accountID, usagePlanID)
+	if _, err := tx.Exec(`DELETE FROM apigw_usage_plan_stages WHERE account_id = ? AND usage_plan_id = ?`, accountID, usagePlanID); err != nil {
+		return fmt.Errorf("delete usage plan stages: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM apigw_usage_plan_keys WHERE account_id = ? AND usage_plan_id = ?`, accountID, usagePlanID); err != nil {
+		return fmt.Errorf("delete usage plan keys: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM apigw_usage_counters WHERE account_id = ? AND usage_plan_id = ?`, accountID, usagePlanID); err != nil {
+		return fmt.Errorf("delete usage plan counters: %w", err)
+	}
 	return tx.Commit()
 }
 

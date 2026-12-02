@@ -539,14 +539,13 @@ func (s *Server) eventsDescribeRule(
 			"Name is required.", readOnly, eventID, verified)
 		return
 	}
-	busName := stringParam(params["EventBusName"])
-	resource := s.eventsRuleARN(verified, busName, ruleName)
-	if !s.authorizeEvents(verified, catalog.ActionEventsDescribeRule, resource) {
-		s.writeEventsError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
-			"User is not authorized to perform events:DescribeRule.", readOnly, eventID, verified)
+	ref, ok := s.prepareEventsRuleRead(w, r, body, requestID, eventID, verified, readOnly,
+		ruleName, stringParam(params["EventBusName"]), catalog.ActionEventsDescribeRule,
+		"User is not authorized to perform events:DescribeRule.")
+	if !ok {
 		return
 	}
-	rule, err := s.store.DescribeRule(verified.AccountID, busName, ruleName)
+	rule, err := s.store.DescribeRule(ref.AccountID, ref.BusName, ref.RuleName)
 	if errors.Is(err, store.ErrNoSuchEventRule) {
 		s.writeEventsError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
 			"Rule does not exist.", readOnly, eventID, verified)
@@ -773,14 +772,13 @@ func (s *Server) eventsListTargetsByRule(
 			"Rule is required.", readOnly, eventID, verified)
 		return
 	}
-	busName := stringParam(params["EventBusName"])
-	resource := s.eventsRuleARN(verified, busName, ruleName)
-	if !s.authorizeEvents(verified, catalog.ActionEventsListTargetsByRule, resource) {
-		s.writeEventsError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
-			"User is not authorized to perform events:ListTargetsByRule.", readOnly, eventID, verified)
+	ref, ok := s.prepareEventsRuleRead(w, r, body, requestID, eventID, verified, readOnly,
+		ruleName, stringParam(params["EventBusName"]), catalog.ActionEventsListTargetsByRule,
+		"User is not authorized to perform events:ListTargetsByRule.")
+	if !ok {
 		return
 	}
-	targets, err := s.store.ListTargetsByRule(verified.AccountID, busName, ruleName)
+	targets, err := s.store.ListTargetsByRule(ref.AccountID, ref.BusName, ref.RuleName)
 	if errors.Is(err, store.ErrNoSuchEventRule) {
 		s.writeEventsError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
 			"Rule does not exist.", readOnly, eventID, verified)
@@ -857,6 +855,11 @@ func (s *Server) eventsPutPermission(
 		condition = rawCond
 	}
 	if err := s.store.PutEventBusPermission(verified.AccountID, busName, statementID, principal, actions, condition); err != nil {
+		if errors.Is(err, store.ErrEventBusPublicPolicy) {
+			s.writeEventsError(w, r, body, requestID, http.StatusForbidden, "PublicPolicyException",
+				"The policy was rejected because it would grant public access to the event bus.", readOnly, eventID, verified)
+			return
+		}
 		if errors.Is(err, store.ErrNoSuchEventBus) {
 			s.writeEventsError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
 				"Event bus does not exist.", readOnly, eventID, verified)
@@ -889,6 +892,11 @@ func (s *Server) eventsRemovePermission(
 		return
 	}
 	if err := s.store.RemoveEventBusPermission(verified.AccountID, busName, statementID); err != nil {
+		if errors.Is(err, store.ErrEventBusPublicPolicy) {
+			s.writeEventsError(w, r, body, requestID, http.StatusForbidden, "PublicPolicyException",
+				"The policy was rejected because it would grant public access to the event bus.", readOnly, eventID, verified)
+			return
+		}
 		if errors.Is(err, store.ErrNoSuchEventBus) {
 			s.writeEventsError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
 				"Event bus does not exist.", readOnly, eventID, verified)

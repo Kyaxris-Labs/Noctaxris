@@ -2,7 +2,7 @@
 
 **Status:** shipped (lab core for REST; lab lite for WebSocket)
 
-REST API (API Gateway v1) lite: CreateRestApi / resource tree / PutMethod / PutIntegration (AWS_PROXY Lambda + MOCK) / CreateDeployment / CreateStage, Floci-shaped execute path. Method auth NONE, AWS_IAM, or CUSTOM/TOKEN/REQUEST Lambda authorizers. Usage plans and API keys lite with `x-api-key` enforcement.
+REST API (API Gateway v1) lite: CreateRestApi / resource tree / PutMethod / PutIntegration (AWS_PROXY Lambda + MOCK) / CreateDeployment / CreateStage, Floci-shaped execute path. Method auth NONE, AWS_IAM, or CUSTOM/TOKEN/REQUEST Lambda authorizers. Usage plans and API keys with `x-api-key` enforcement, plus usage-plan throttle and quota on invoke.
 
 WebSocket APIs (v2 ProtocolType WEBSOCKET) lite: `$connect` / `$disconnect` / `$default` AWS_PROXY routes, in-memory connections, HTTP lab stand-in (not a real `ws://` upgrade).
 
@@ -19,7 +19,7 @@ HTTP API remains under [apigatewayv2.md](apigatewayv2.md).
 | Integration | `PutIntegration` / `GetIntegration` (`AWS_PROXY` Lambda, `MOCK`, or opt-in `HTTP_PROXY` / `VPC_LINK`) |
 | Deploy | `CreateDeployment` (optional `stageName` creates/updates stage), `CreateStage`, `GetStage` |
 | API keys | `CreateApiKey`, `GetApiKey`, `GetApiKeys`, `DeleteApiKey` (plaintext value once on create; HMAC at rest) |
-| Usage plans | `CreateUsagePlan`, `GetUsagePlan`, `GetUsagePlans`, `DeleteUsagePlan`, `CreateUsagePlanKey`, `GetUsagePlanKeys`, `DeleteUsagePlanKey` |
+| Usage plans | `CreateUsagePlan`, `GetUsagePlan`, `GetUsagePlans`, `UpdateUsagePlan`, `DeleteUsagePlan`, `CreateUsagePlanKey`, `GetUsagePlanKeys`, `DeleteUsagePlanKey` |
 | Invoke | `GET/POST http://127.0.0.1:4566/restapis/{apiId}/{stage}/_user_request_/{path}` |
 
 Management uses SigV4 service `apigateway` on `/restapis/...`, `/apikeys`, and `/usageplans` (not `/v2/apis`). Execute is data-plane and does not require management SigV4.
@@ -39,8 +39,13 @@ Management uses SigV4 service `apigateway` on `/restapis/...`, `/apikeys`, and `
 | Method `apiKeyRequired=true` | Require header `x-api-key` matching an enabled API key associated (via usage plan key) with a usage plan that includes this API stage |
 | Stage under a usage plan | Same `x-api-key` requirement (fail closed when key missing, disabled, or not associated) |
 | CreateApiKey | Returns plaintext `value` once; only HMAC-SHA256 (master key) is stored |
+| Missing or invalid `x-api-key` | HTTP 403, `Content-Type: application/json`, body `{"message":"Forbidden"}` |
+| Usage-plan throttle | Token bucket from `throttle.rateLimit` (requests per second) and `throttle.burstLimit`. The lowest rate, then the lowest burst, wins when several plans apply |
+| Usage-plan quota | Counter per key per UTC `DAY`, `WEEK` (Monday start), or `MONTH` window. The lowest `quota.limit` wins |
+| No throttle and no quota | That plan does not meter |
+| Limit exceeded | HTTP 429, `Content-Type: application/json`, body `{"message":"Limit Exceeded"}`. A store error on the counter denies the invoke |
 
-No throttle/quota metering in lab lite.
+`CreateUsagePlan` accepts `throttle.rateLimit`, `throttle.burstLimit`, `quota.limit`, and `quota.period` (`DAY`, `WEEK`, or `MONTH`). `UpdateUsagePlan` is `PATCH /usageplans/{id}` with `patchOperations` (`replace` or `remove` on `/throttle`, `/throttle/rateLimit`, `/throttle/burstLimit`, `/quota`, `/quota/limit`, `/quota/period`) or the same throttle and quota objects.
 
 ### Integrations
 
@@ -132,7 +137,7 @@ curl -s -X POST "http://127.0.0.1:4566/ws-api/$API/\$default/\$connect"
 - WebSocket route `JWT` and `CUSTOM` (Lambda) authorizers on `/ws-api/...` lab invoke (HTTP API JWT/CUSTOM remain available on `/http-api/...`)
 - WAFv2 `AssociateWebACL` for REST API `restapis/...` ARNs (no REST execute enforce path yet; HTTP API / execute-api / AppSync / Function URL / ALB shapes associate and enforce)
 - Authorizer result caching / identity validation expressions / Cognito user pool authorizers
-- Usage plan throttle and quota metering
+- Usage plan per-method throttle overrides and quota offset
 - Models, validators, gateway responses
 - Method / integration response maps beyond MOCK default body
 - Import/export OpenAPI, custom domains, base path mappings

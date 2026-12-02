@@ -25,7 +25,7 @@ Lab IAM control plane for users, roles, managed and inline policies, access keys
 | SAML IdP | `CreateSAMLProvider`, `DeleteSAMLProvider`, `ListSAMLProviders`, `GetSAMLProvider` |
 | Virtual MFA | `CreateVirtualMFADevice`, `EnableMFADevice`, `ListMFADevices`, `DeactivateMFADevice` |
 
-Group-attached and inline policies feed identity documents for authorization. Access-key secrets are sealed at rest.
+Group-attached and inline policies feed identity documents for authorization. Access-key secrets are sealed at rest. CreateAccessKey allows two keys per IAM user. Active and Inactive both count. A third key returns HTTP 409 `LimitExceeded` and is not stored. DeleteAccessKey frees a slot. Account root keys are outside this quota.
 
 ### Authz notes
 

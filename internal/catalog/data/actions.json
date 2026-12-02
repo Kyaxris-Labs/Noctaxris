@@ -2645,6 +2645,10 @@
       "value": "apigateway:GetUsagePlans"
     },
     {
+      "name": "ActionAPIGatewayUpdateUsagePlan",
+      "value": "apigateway:UpdateUsagePlan"
+    },
+    {
       "name": "ActionAPIGatewayDeleteUsagePlan",
       "value": "apigateway:DeleteUsagePlan"
     },
@@ -3968,6 +3972,7 @@
     "apigateway:GetUsagePlans",
     "apigateway:PutIntegration",
     "apigateway:PutMethod",
+    "apigateway:UpdateUsagePlan",
     "apigatewayv2:CreateApi",
     "apigatewayv2:CreateAuthorizer",
     "apigatewayv2:CreateIntegration",
@@ -4918,7 +4923,7 @@
     "wafv2:UpdateIPSet",
     "wafv2:UpdateWebACL"
   ],
-  "count": 983,
+  "count": 984,
   "source": "Action* constants in actions.go",
-  "generated": "2026-10-02T19:08:28.142450+00:00"
+  "generated": "2026-12-02T14:24:09.733868+00:00"
 }

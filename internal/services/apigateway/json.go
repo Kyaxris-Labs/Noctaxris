@@ -87,13 +87,13 @@ func MethodJSON(m store.RestMethod) ([]byte, error) {
 // IntegrationJSON builds PutIntegration / GetIntegration response.
 func IntegrationJSON(in store.RestIntegration) ([]byte, error) {
 	m := map[string]any{
-		"type":                  in.Type,
-		"uri":                   in.URI,
-		"httpMethod":            in.IntegrationHTTPMethod,
-		"passthroughBehavior":   "WHEN_NO_MATCH",
-		"timeoutInMillis":       29000,
-		"cacheNamespace":        in.ResourceID,
-		"cacheKeyParameters":    []string{},
+		"type":                in.Type,
+		"uri":                 in.URI,
+		"httpMethod":          in.IntegrationHTTPMethod,
+		"passthroughBehavior": "WHEN_NO_MATCH",
+		"timeoutInMillis":     29000,
+		"cacheNamespace":      in.ResourceID,
+		"cacheKeyParameters":  []string{},
 	}
 	if in.Credentials != "" {
 		m["credentials"] = in.Credentials
@@ -178,36 +178,43 @@ func ApiKeysJSON(keys []store.RestAPIKey) ([]byte, error) {
 	return json.Marshal(map[string]any{"item": items})
 }
 
-// UsagePlanJSON builds CreateUsagePlan / GetUsagePlan response.
-func UsagePlanJSON(p store.RestUsagePlan) ([]byte, error) {
+func usagePlanItem(p store.RestUsagePlan) map[string]any {
 	stages := make([]map[string]any, 0, len(p.APIStages))
 	for _, st := range p.APIStages {
 		stages = append(stages, map[string]any{"apiId": st.APIID, "stage": st.Stage})
 	}
-	return json.Marshal(map[string]any{
+	item := map[string]any{
 		"id":          p.ID,
 		"name":        p.Name,
 		"description": p.Description,
 		"apiStages":   stages,
 		"createdDate": createdDateUnix(p.CreatedAt),
-	})
+	}
+	if p.Throttle.RateLimit > 0 || p.Throttle.BurstLimit > 0 {
+		item["throttle"] = map[string]any{
+			"burstLimit": p.Throttle.BurstLimit,
+			"rateLimit":  p.Throttle.RateLimit,
+		}
+	}
+	if p.Quota.Limit > 0 && p.Quota.Period != "" {
+		item["quota"] = map[string]any{
+			"limit":  p.Quota.Limit,
+			"period": p.Quota.Period,
+		}
+	}
+	return item
+}
+
+// UsagePlanJSON builds CreateUsagePlan / GetUsagePlan response.
+func UsagePlanJSON(p store.RestUsagePlan) ([]byte, error) {
+	return json.Marshal(usagePlanItem(p))
 }
 
 // UsagePlansJSON builds GetUsagePlans response.
 func UsagePlansJSON(plans []store.RestUsagePlan) ([]byte, error) {
 	items := make([]map[string]any, 0, len(plans))
 	for _, p := range plans {
-		stages := make([]map[string]any, 0, len(p.APIStages))
-		for _, st := range p.APIStages {
-			stages = append(stages, map[string]any{"apiId": st.APIID, "stage": st.Stage})
-		}
-		items = append(items, map[string]any{
-			"id":          p.ID,
-			"name":        p.Name,
-			"description": p.Description,
-			"apiStages":   stages,
-			"createdDate": createdDateUnix(p.CreatedAt),
-		})
+		items = append(items, usagePlanItem(p))
 	}
 	return json.Marshal(map[string]any{"item": items})
 }
@@ -233,4 +240,3 @@ func UsagePlanKeysJSON(keys []store.RestUsagePlanKey) ([]byte, error) {
 	}
 	return json.Marshal(map[string]any{"item": items})
 }
-

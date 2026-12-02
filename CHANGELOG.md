@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- API Gateway REST invoke returns `{"message":"Forbidden"}` for a missing or invalid API key. A usage plan throttle or quota returns `{"message":"Limit Exceeded"}`.
+- IAM users can hold two access keys. A third `CreateAccessKey` returns `LimitExceeded`.
+- KMS authorization fills `kms:ResourceAliases` from the key's aliases.
+- EventBridge `DescribeRule` and `ListTargetsByRule` honor the bus resource policy for another account. A wildcard principal without an account limit is `PublicPolicyException`.
+
 ## 1.8.2
 
 Patch after 1.8.1: dependency refresh, including the Gorilla WebSocket mask-key fix. Docker Hub: `kyaxris/noctaxris` (`1.8.2`, `1.8`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).

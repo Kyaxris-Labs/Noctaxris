@@ -114,6 +114,13 @@ func (s *Store) DeleteUser(accountID, userName string) error {
 	return nil
 }
 
+// maxIAMUserAccessKeys is the IAM quota for long-lived keys on one user.
+// Active and Inactive both count. Account root keys are not created here.
+const maxIAMUserAccessKeys = 2
+
+// ErrAccessKeyLimit is returned when an IAM user already has two access keys.
+var ErrAccessKeyLimit = errors.New("Cannot exceed quota for AccessKeysPerUser: 2")
+
 // CreateUserAccessKey mints a long-lived AKIA key for an IAM user.
 func (s *Store) CreateUserAccessKey(accountID, userName string) (accessKeyID, secret string, err error) {
 	if _, err := s.GetUser(accountID, userName); err != nil {
@@ -134,14 +141,25 @@ func (s *Store) CreateUserAccessKey(accountID, userName string) (accessKeyID, se
 	if err != nil {
 		return "", "", fmt.Errorf("seal secret: %w", err)
 	}
-	_, err = s.db.Exec(
+	// One statement so two overlapping creates cannot both pass a prior count.
+	res, err := s.db.Exec(
 		`INSERT INTO access_keys
 		 (access_key_id, account_id, secret_ciphertext, is_root, user_name, status)
-		 VALUES (?, ?, ?, 0, ?, ?)`,
+		 SELECT ?, ?, ?, 0, ?, ?
+		 WHERE (SELECT COUNT(*) FROM access_keys
+		        WHERE account_id = ? AND user_name = ? AND is_root = 0) < ?`,
 		accessKeyID, accountID, sealed, userName, AccessKeyStatusActive,
+		accountID, userName, maxIAMUserAccessKeys,
 	)
 	if err != nil {
 		return "", "", fmt.Errorf("create access key for %s/%s: %w", accountID, userName, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return "", "", fmt.Errorf("create access key for %s/%s: %w", accountID, userName, err)
+	}
+	if n == 0 {
+		return "", "", ErrAccessKeyLimit
 	}
 	return accessKeyID, secret, nil
 }
