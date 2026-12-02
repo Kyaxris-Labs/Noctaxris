@@ -182,6 +182,14 @@ func TestFunctionURLNoneAllowsWhenResourcePolicyAllowsPublic(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := st.AddFunctionPermissionWithOpts(testAccountID, "url-none-allow", store.AddFunctionPermissionOpts{
+		StatementID:         "PublicInvoke",
+		Action:              "lambda:InvokeFunction",
+		Principal:           "*",
+		FunctionUrlAuthType: "NONE",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	path := "/lambda-url/" + testAccountID + "/url-none-allow"
 	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4566"+path, strings.NewReader(`{}`))
