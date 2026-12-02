@@ -38,18 +38,19 @@ Parameter metadata lives in SQLite. Each `PutParameter` (including overwrite) ap
 | Item | Behavior |
 |------|----------|
 | Create | JSON `Content` with a top-level `parameters` object (`type` `String` or `StringList`, `default` optional) and a `mainSteps` array. A step whose `action` or `type` is `aws:runShellScript` must include `inputs.runCommand` as an array of strings |
-| Built-in | `AWS-RunShellScript` is always listed and can be fetched. It cannot be deleted or replaced. SendCommand still uses `Parameters.commands` for that name |
+| Built-in | `AWS-RunShellScript` is always listed and can be fetched. It cannot be deleted or replaced. Its `runCommand` is `{{ commands }}`, filled from `Parameters.commands` |
 | Store | One version (`1`) per account and region. `GetDocument` returns the stored JSON. `DescribeDocument` returns metadata without the body |
 
-`runCommand` strings may contain `{{ssm:parameter-name}}` and `{{ssm-secure:parameter-name}}`. Those are resolved at invocation, not at create.
+`runCommand` strings may contain `{{ParameterName}}` for a declared document parameter, plus `{{ssm:parameter-name}}` and `{{ssm-secure:parameter-name}}`. Document parameters are filled at `SendCommand` from `Parameters`, or from the document `default` when the caller omits the name. A missing required parameter is `ValidationException` and does not run. A `String` value is inserted literally. A `StringList` that is the whole line becomes one line per value. A `StringList` inside a longer line is comma-joined. Parameter Store references are resolved after that, at invocation, not at create.
 
 ### Run Command
 
 | Item | Behavior |
 |------|----------|
 | Documents | `AWS-RunShellScript`, or a stored Command document name. A missing name is `InvalidDocument` |
-| Built-in parameters | `Parameters.commands` string list (joined with newlines, run as `sh -c`) |
-| Custom steps | `inputs.runCommand` strings from each `aws:runShellScript` step, in order, then the same `sh -c` |
+| Built-in parameters | `Parameters.commands` replaces `{{ commands }}` in `AWS-RunShellScript`, then the lines run as `sh -c` |
+| Custom steps | `inputs.runCommand` strings from each `aws:runShellScript` step, in order, after document-parameter substitution, then the same `sh -c` |
+| Document parameters | `{{Name}}` and `{{ Name }}` use the `SendCommand` `Parameters` entry, or the document default. Unknown names and a missing required name are `ValidationException` before any execution. Inserted text is not scanned again and is not written to logs |
 | Substitution | `{{ssm:name}}` and `{{ssm-secure:name}}` are replaced literally from Parameter Store as the caller (`ssm:GetParameter`, plus `kms:Decrypt` when the parameter is a SecureString). A missing parameter, a GetParameter deny, or a decrypt deny fails that invocation and does not exec. Values are not written to logs |
 | Targets | Each `InstanceId` is checked against the caller's identity policy for `ssm:SendCommand`. Condition keys `ssm:resourceTag/<key>` and `aws:ResourceTag/<key>` are set from tags on `arn:aws:ec2:region:account:instance/<id>` (resource tag store). A tag lookup error fails the call closed. If every target is denied, the call is `AccessDenied`. If some are denied, those invocations are `Failed` and are not executed |
 | Stopped | An instance whose state is `stopped` is not executed. The invocation is `Cancelled` with a status detail that names the state. The exec path still refuses any state other than `running` |

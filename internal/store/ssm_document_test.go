@@ -82,3 +82,53 @@ func TestSSMDocumentContentRejectsBadShape(t *testing.T) {
 		t.Fatal("expected type rejection")
 	}
 }
+
+func TestApplySSMDocumentParameters(t *testing.T) {
+	content := `{
+	  "parameters": {
+	    "LedgerKey": {"type": "String"},
+	    "notes": {"type": "StringList", "default": ["one", "two"]},
+	    "label": {"type": "String", "default": "kept"}
+	  },
+	  "mainSteps": [{"action": "aws:runShellScript", "inputs": {"runCommand": ["true"]}}]
+	}`
+	cmds := []string{
+		"close_pass=$(echo {{LedgerKey}})",
+		"{{ notes }}",
+		"echo {{label}} {{ssm:/app/msg}}",
+	}
+	got, err := store.ApplySSMDocumentParameters(cmds, content, map[string][]string{
+		"LedgerKey": {"kept; token"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("lines=%v", got)
+	}
+	if got[0] != "close_pass=$(echo kept; token)" {
+		t.Fatalf("embedded=%q", got[0])
+	}
+	if got[1] != "one" || got[2] != "two" {
+		t.Fatalf("list=%v", got)
+	}
+	if got[3] != "echo kept {{ssm:/app/msg}}" {
+		t.Fatalf("default and parameter store ref=%q", got[3])
+	}
+
+	if _, err := store.ApplySSMDocumentParameters(cmds, content, nil); err == nil || !strings.Contains(err.Error(), "LedgerKey") {
+		t.Fatalf("missing required err=%v", err)
+	}
+	if _, err := store.ApplySSMDocumentParameters(cmds, content, map[string][]string{
+		"LedgerKey": {"x"},
+		"extra":     {"y"},
+	}); err == nil || !strings.Contains(err.Error(), "unknown parameter") {
+		t.Fatalf("unknown err=%v", err)
+	}
+	joined, err := store.ApplySSMDocumentParameters([]string{"echo {{notes}}"}, content, map[string][]string{
+		"LedgerKey": {"x"},
+	})
+	if err != nil || len(joined) != 1 || joined[0] != "echo one,two" {
+		t.Fatalf("joined=%v err=%v", joined, err)
+	}
+}

@@ -99,27 +99,28 @@ func (s *Server) ssmSendCommand(
 	docVersion, _ := params["DocumentVersion"].(string)
 	parameters := ssmParametersMap(params["Parameters"])
 
-	var templates []string
-	if documentName == store.SSMDocumentRunShellScript {
-		templates = parameters["commands"]
-	} else {
-		doc, err := s.store.GetSSMDocument(verified.AccountID, region, documentName)
-		if errors.Is(err, store.ErrSSMDocumentNotFound) {
-			s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "InvalidDocument",
-				"Document "+documentName+" does not exist.", readOnly, eventID, verified)
-			return
-		}
-		if err != nil {
-			s.writeSSMError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to load document.", readOnly, eventID, verified)
-			return
-		}
-		templates, err = store.SSMDocumentShellCommands(doc.Content)
-		if err != nil {
-			s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "InvalidDocumentContent",
-				err.Error(), readOnly, eventID, verified)
-			return
-		}
+	doc, err := s.store.GetSSMDocument(verified.AccountID, region, documentName)
+	if errors.Is(err, store.ErrSSMDocumentNotFound) {
+		s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "InvalidDocument",
+			"Document "+documentName+" does not exist.", readOnly, eventID, verified)
+		return
+	}
+	if err != nil {
+		s.writeSSMError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to load document.", readOnly, eventID, verified)
+		return
+	}
+	templates, err := store.SSMDocumentShellCommands(doc.Content)
+	if err != nil {
+		s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "InvalidDocumentContent",
+			err.Error(), readOnly, eventID, verified)
+		return
+	}
+	templates, err = store.ApplySSMDocumentParameters(templates, doc.Content, parameters)
+	if err != nil {
+		s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
+			err.Error(), readOnly, eventID, verified)
+		return
 	}
 
 	cmd, _, err := s.store.CreateSSMCommand(

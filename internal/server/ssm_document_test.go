@@ -433,6 +433,69 @@ func TestSSMSendCommandStoppedInstanceDoesNotExec(t *testing.T) {
 	}
 }
 
+func TestSSMSendCommandDocumentParameterInterpolates(t *testing.T) {
+	srv, st, _ := newTestServerStore(t)
+	handler := srv.Handler()
+	now := time.Now().UTC().Truncate(time.Second)
+	content := `{
+	  "parameters": {"LedgerKey": {"type": "String"}},
+	  "mainSteps": [{"action": "aws:runShellScript", "inputs": {"runCommand": ["close_pass=$(echo {{LedgerKey}})"]}}]
+	}`
+	createRec := mustSSMJSON(t, handler, "CreateDocument", map[string]any{
+		"Name": "MonthPack", "Content": content,
+	}, now)
+	if createRec.Code != http.StatusOK {
+		t.Fatalf("CreateDocument status=%d body=%q", createRec.Code, createRec.Body.String())
+	}
+	list, err := st.RunInstances(testAccountID, testRegion, store.RunInstancesInput{
+		ImageID: "ami-alpine", MinCount: 1, MaxCount: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	instanceID := list[0].InstanceID
+	if err := st.SetEC2ContainerID(testAccountID, testRegion, instanceID, "cid-param", store.EC2StateRunning); err != nil {
+		t.Fatal(err)
+	}
+	var ran atomic.Bool
+	srv.SetSSMExecHookForTest(func(_ context.Context, _ string, commands []string, _ int) (compute.ExecResult, error) {
+		ran.Store(true)
+		if len(commands) != 1 || commands[0] != "close_pass=$(echo kept; token)" {
+			t.Fatalf("commands=%v", commands)
+		}
+		return compute.ExecResult{Stdout: "ok\n", ExitCode: 0}, nil
+	})
+
+	missing := mustSSMJSON(t, handler, "SendCommand", map[string]any{
+		"DocumentName":   "MonthPack",
+		"InstanceIds":    []string{instanceID},
+		"TimeoutSeconds": 60,
+	}, now)
+	if missing.Code != http.StatusBadRequest || !strings.Contains(missing.Body.String(), "LedgerKey") {
+		t.Fatalf("missing parameter status=%d body=%q", missing.Code, missing.Body.String())
+	}
+	if ran.Load() {
+		t.Fatal("missing parameter executed")
+	}
+
+	sendRec := mustSSMJSON(t, handler, "SendCommand", map[string]any{
+		"DocumentName":   "MonthPack",
+		"InstanceIds":    []string{instanceID},
+		"TimeoutSeconds": 60,
+		"Parameters":     map[string]any{"LedgerKey": []string{"kept; token"}},
+	}, now)
+	if sendRec.Code != http.StatusOK {
+		t.Fatalf("SendCommand status=%d body=%q", sendRec.Code, sendRec.Body.String())
+	}
+	inv := waitSSMInvocation(t, handler, ssmCommandID(t, sendRec.Body.Bytes()), instanceID, testAccessKey, testSecret, now)
+	if inv["Status"] != store.SSMCommandStatusSuccess {
+		t.Fatalf("invocation=%v", inv)
+	}
+	if stdout, _ := inv["StandardOutputContent"].(string); strings.Contains(stdout, "kept; token") {
+		t.Fatalf("parameter value echoed in output %q", stdout)
+	}
+}
+
 func TestSSMDescribeInstanceInformation(t *testing.T) {
 	srv, st, _ := newTestServerStore(t)
 	handler := srv.Handler()

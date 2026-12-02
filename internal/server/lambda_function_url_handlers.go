@@ -369,29 +369,34 @@ func parseFunctionURLCorsAllowOrigins(params map[string]any) []string {
 }
 
 // authorizeFunctionURLNoneResourcePolicy evaluates a resource-based policy for
-// AuthType NONE public invoke. Empty policy denies (fail-closed; matches cloud
-// Function URL AuthType NONE requiring AddPermission Principal "*"). Explicit
-// Deny wins; Allow requires a matching Principal "*" / public grant.
+// AuthType NONE public invoke. Empty policy denies. Explicit Deny wins. Allow
+// requires a public principal for both lambda:InvokeFunctionUrl and
+// lambda:InvokeFunction. One of those actions is not enough.
 func (s *Server) authorizeFunctionURLNoneResourcePolicy(accountID, functionARN, resourcePolicy, authType string) bool {
 	policy := strings.TrimSpace(resourcePolicy)
 	if policy == "" {
 		return false
 	}
-	caller := authz.RequestContext{
-		Principal: identity.AnonymousPrincipal(accountID),
-		Action:    catalog.ActionLambdaInvokeFunctionUrl,
-		Resource:  functionARN,
-		ConditionKeys: map[string]string{
-			"lambda:FunctionUrlAuthType":   authType,
-			"lambda:InvokedViaFunctionUrl": "true",
-		},
+	for _, action := range []string{catalog.ActionLambdaInvokeFunctionUrl, catalog.ActionLambdaInvoke} {
+		caller := authz.RequestContext{
+			Principal: identity.AnonymousPrincipal(accountID),
+			Action:    action,
+			Resource:  functionARN,
+			ConditionKeys: map[string]string{
+				"lambda:FunctionUrlAuthType":   authType,
+				"lambda:InvokedViaFunctionUrl": "true",
+			},
+		}
+		if authz.EvaluateDynamoDB(authz.DynamoDBRequest{
+			Caller:            caller,
+			IdentityDocs:      nil,
+			ResourcePolicyDoc: policy,
+			ResourceAccountID: accountID,
+		}) != authz.Allow {
+			return false
+		}
 	}
-	return authz.EvaluateDynamoDB(authz.DynamoDBRequest{
-		Caller:            caller,
-		IdentityDocs:      nil,
-		ResourcePolicyDoc: policy,
-		ResourceAccountID: accountID,
-	}) == authz.Allow
+	return true
 }
 
 func setFunctionURLCORSHeaders(w http.ResponseWriter, requestOrigin string, allowOrigins []string) {
