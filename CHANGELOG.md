@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.8.2
+
+Patch after 1.8.1: dependency refresh, including the Gorilla WebSocket mask-key fix. Docker Hub: `kyaxris/noctaxris` (`1.8.2`, `1.8`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+
+- Dependencies: `gorilla/websocket` v1.5.4-0.20240701034025-d67f41855da4 (GO-2026-6278), `go-jose/v4` v4.1.9, `golang.org/x/crypto` v0.59.0, `golang.org/x/net` v0.63.0, `paho.mqtt.golang` v1.5.2, `amqp091-go` v1.17.0, `moby/moby` client v0.6.3 / api v1.57.0, `modernc.org/sqlite` v1.64.0, `pgx/v5` v5.13.0, `go-sql-driver/mysql` v1.11.0, `validator/v10` v10.30.6.
+
 ## 1.8.1
 
 Patch after 1.8.0: Go 1.27.4 for stdlib net/http govulncheck clear. Docker Hub: `kyaxris/noctaxris` (`1.8.1`, `1.8`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
