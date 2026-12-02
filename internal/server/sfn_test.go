@@ -207,3 +207,94 @@ func sfnTaskTokenFromHistoryBody(t *testing.T, raw []byte) string {
 	}
 	return ""
 }
+
+func TestSFNStartExecutionTaskCredentialsPassRole(t *testing.T) {
+	srv, st, _ := newTestServerStore(t)
+	handler := srv.Handler()
+	now := time.Now().UTC().Truncate(time.Second)
+	account := testAccountID
+	trustStates := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"states.amazonaws.com"},"Action":"sts:AssumeRole"}]}`
+	trustLambda := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}`
+	smRole, err := st.CreateRole(account, "sfn-http-sm", trustStates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskRole, err := st.CreateRole(account, "sfn-http-task", trustStates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badTrust, err := st.CreateRole(account, "sfn-http-lambda-trust", trustLambda)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := st.CreateQueue(account, testRegion, "127.0.0.1:4566", "sfn-http-q", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:SendMessage","Resource":"*"}]}`
+	if err := st.PutInlinePolicy(taskRole, "send", allow); err != nil {
+		t.Fatal(err)
+	}
+
+	createAndStart := func(t *testing.T, name, credRole string) *httptest.ResponseRecorder {
+		t.Helper()
+		def := `{"StartAt":"Send","States":{"Send":{"Type":"Task","Resource":"` + q.QueueARN + `","Credentials":{"RoleArn":"` + credRole + `"},"Parameters":{"Messages":[{"MessageBody":"kept-one"},{"MessageBody":"kept-two"}],"UnsentNote":"do-not-echo"},"End":true}}}`
+		create := mustSFNJSON(t, handler, "CreateStateMachine", map[string]any{
+			"name": name, "definition": def, "roleArn": smRole,
+		}, now)
+		if create.Code != http.StatusOK {
+			t.Fatalf("CreateStateMachine %d %s", create.Code, create.Body.String())
+		}
+		var createOut map[string]any
+		_ = json.Unmarshal(create.Body.Bytes(), &createOut)
+		smARN, _ := createOut["stateMachineArn"].(string)
+		return mustSFNJSON(t, handler, "StartExecution", map[string]any{
+			"stateMachineArn": smARN, "name": "run", "input": `{}`,
+		}, now)
+	}
+
+	missing := createAndStart(t, "sfn-http-missing", "arn:aws:iam::"+account+":role/sfn-http-missing")
+	if missing.Code != http.StatusForbidden || !strings.Contains(missing.Body.String(), "Role not found") {
+		t.Fatalf("missing role want 403 Role not found, got %d %s", missing.Code, missing.Body.String())
+	}
+	other := createAndStart(t, "sfn-http-other", "arn:aws:iam::999999999999:role/other")
+	if other.Code != http.StatusForbidden || !strings.Contains(other.Body.String(), "same account") {
+		t.Fatalf("other account want 403 same account, got %d %s", other.Code, other.Body.String())
+	}
+	denied := createAndStart(t, "sfn-http-deny", badTrust)
+	if denied.Code != http.StatusForbidden || !strings.Contains(denied.Body.String(), "not authorized to pass role") {
+		t.Fatalf("PassRole deny want 403, got %d %s", denied.Code, denied.Body.String())
+	}
+	msgs, err := st.ReceiveMessages(account, q.QueueName, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("failed PassRole checks sent %d messages", len(msgs))
+	}
+
+	okStart := createAndStart(t, "sfn-http-ok", taskRole)
+	if okStart.Code != http.StatusOK {
+		t.Fatalf("present role StartExecution %d %s", okStart.Code, okStart.Body.String())
+	}
+	var startOut map[string]any
+	_ = json.Unmarshal(okStart.Body.Bytes(), &startOut)
+	execARN, _ := startOut["executionArn"].(string)
+	desc := mustSFNJSON(t, handler, "DescribeExecution", map[string]any{"executionArn": execARN}, now)
+	var descOut map[string]any
+	_ = json.Unmarshal(desc.Body.Bytes(), &descOut)
+	if descOut["status"] != "SUCCEEDED" {
+		t.Fatalf("want SUCCEEDED got %v body=%s", descOut["status"], desc.Body.String())
+	}
+	output, _ := descOut["output"].(string)
+	if strings.Contains(output, "do-not-echo") || strings.Contains(output, "kept-one") {
+		t.Fatalf("output echoed parameters: %s", output)
+	}
+	msgs, err = st.ReceiveMessages(account, q.QueueName, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("present role sent %d messages, want 2", len(msgs))
+	}
+}

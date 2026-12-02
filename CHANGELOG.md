@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- EC2 instance metadata requires an IMDSv2 session token. `PUT /latest/api/token` accepts a TTL from 1 to 21600 seconds. GETs without a valid token for that source address are 401. Role credential JSON is served from the registration file. IPv6 metadata is not served.
+- Step Functions tasks accept `Credentials.RoleArn` after a PassRole check, send each SQS parameter message, and evaluate nested Choice paths with And, Or, and Not.
 - SSM Command documents (`CreateDocument`, `GetDocument`, `DescribeDocument`, `ListDocuments`, `DeleteDocument`). `SendCommand` checks `ssm:resourceTag` on each instance, substitutes `{{ssm:name}}` and `{{ssm-secure:name}}` only when the caller can read the parameter, and records stdout and stderr separately. Stopped instances are not executed. `DescribeInstanceInformation` lists instance state.
 - CodeBuild webhook filters accept `ACTOR_ACCOUNT_ID`. A pull-request event can run the `build` phase from the supplied buildspec under the project role. AppConfig `StartDeployment` accepts `AppConfig.AllAtOnce` and rejects an unknown strategy id.
 - Opt-in OIDC issuer (`NOCTAXRIS_OIDC_ISSUER_ENABLE`, `NOCTAXRIS_OIDC_ISSUER_URL`). Discovery and JWKS are public when the flag is on. `POST /token` requires the management account root. `AssumeRoleWithWebIdentity` verifies that issuer in-process.

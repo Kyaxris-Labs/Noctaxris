@@ -270,7 +270,7 @@ func TestSFNCoverageWave2ListDeleteInvokerWaitPath(t *testing.T) {
 	}
 
 	called := false
-	st.SetSFNTaskInvoker(func(resourceARN, inputJSON string) (string, error) {
+	st.SetSFNTaskInvoker(func(ctx store.SFNTaskContext) (string, error) {
 		called = true
 		return `{"ok":true}`, nil
 	})
