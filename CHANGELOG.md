@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.9.0
+
+Minor after 1.8.2: identity pools, registry pull, an opt-in issuer, command documents, IMDSv2, and task credentials. Docker Hub: `kyaxris/noctaxris` (`1.9.0`, `1.9`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+
 - EC2 instance metadata requires an IMDSv2 session token. `PUT /latest/api/token` accepts a TTL from 1 to 21600 seconds. GETs without a valid token for that source address are 401. Role credential JSON is served from the registration file. IPv6 metadata is not served.
 - Step Functions tasks accept `Credentials.RoleArn` only when the state machine role can pass that role, including when an event starts the execution. Tasks send each SQS parameter message, and Choice evaluates nested paths with And, Or, and Not.
 - SSM Command documents (`CreateDocument`, `GetDocument`, `DescribeDocument`, `ListDocuments`, `DeleteDocument`). `SendCommand` checks `ssm:resourceTag` on each instance, fills declared `{{ParameterName}}` values from the command parameters, substitutes `{{ssm:name}}` and `{{ssm-secure:name}}` only when the caller can read the parameter, and records stdout and stderr separately. Stopped instances are not executed. `DescribeInstanceInformation` lists instance state.
