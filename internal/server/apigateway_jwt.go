@@ -71,6 +71,13 @@ func (s *Server) loadJWKSForIssuer(issuer string) ([]byte, error) {
 		}
 		return jwks, nil
 	}
+	if jwksfetch.IsOptInIssuer(issuer, s.cfg.OIDCIssuerURL, s.cfg.OIDCIssuerEnable) {
+		signer, err := s.oidcSigningKey()
+		if err != nil {
+			return nil, fmt.Errorf("oidc issuer jwks: %w", err)
+		}
+		return signer.PublicJWKS()
+	}
 	return jwksfetch.FetchRemoteJWKS(issuer, nil)
 }
 

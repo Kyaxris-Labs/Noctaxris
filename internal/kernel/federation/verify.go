@@ -16,6 +16,7 @@ import (
 
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/jwksfetch"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/jwtutil"
+	"github.com/Kyaxris-Labs/Noctaxris/internal/oidcissuer"
 )
 
 // Error codes matching STS federation failures.
@@ -371,6 +372,13 @@ type OIDCClaims struct {
 	StringClaims map[string]string
 }
 
+// LocalIssuer is the opt-in in-process OIDC issuer. Enabled false keeps remote JWKS rules.
+type LocalIssuer struct {
+	Enabled  bool
+	Issuer   string
+	DataRoot string
+}
+
 // VerifyWebIdentityJWT validates a JWT against JWKS fetched from issuer.
 // Requires matching iss and aud (clientID). Fail-closed on any error.
 // Remote JWKS requires NOCTAXRIS_ALLOW_REMOTE_JWKS with a public host allowlist (SSRF fail-closed).
@@ -380,23 +388,47 @@ func VerifyWebIdentityJWT(token, issuerURL, clientID string, httpClient *http.Cl
 
 // VerifyWebIdentityJWTClients is VerifyWebIdentityJWT with a ClientIDList (any aud match).
 func VerifyWebIdentityJWTClients(token, issuerURL string, clientIDs []string, httpClient *http.Client) (OIDCClaims, error) {
+	return VerifyWebIdentityJWTClientsLocal(token, issuerURL, clientIDs, httpClient, LocalIssuer{})
+}
+
+// VerifyWebIdentityJWTClientsLocal verifies a web-identity JWT.
+// Tokens for LocalIssuer use the data-root key. Every other issuer still uses remote JWKS rules.
+func VerifyWebIdentityJWTClientsLocal(token, issuerURL string, clientIDs []string, httpClient *http.Client, local LocalIssuer) (OIDCClaims, error) {
 	issuerURL = strings.TrimRight(issuerURL, "/")
 	if issuerURL == "" || token == "" || len(clientIDs) == 0 {
 		return OIDCClaims{}, newError(CodeInvalidIdentityToken, "OIDC token validation inputs incomplete")
 	}
-	if jwksfetch.IsLabCognitoIssuer(issuerURL) {
-		return OIDCClaims{}, newError(CodeInvalidIdentityToken, "lab Cognito issuer requires in-process JWKS path")
-	}
-	body, err := jwksfetch.FetchRemoteJWKS(issuerURL, httpClient)
+	body, err := webIdentityJWKS(issuerURL, httpClient, local)
 	if err != nil {
-		return OIDCClaims{}, newError(CodeInvalidIdentityToken, "JWKS unreachable; assertion rejected")
+		return OIDCClaims{}, err
 	}
-
 	claimsMap, err := jwtutil.VerifyCompactRS256(token, body)
 	if err != nil {
 		return OIDCClaims{}, newError(CodeInvalidIdentityToken, "JWT signature verification failed")
 	}
 	return validateWebIdentityClaimsClients(claimsMap, issuerURL, clientIDs, time.Now().UTC())
+}
+
+func webIdentityJWKS(issuerURL string, httpClient *http.Client, local LocalIssuer) ([]byte, error) {
+	if jwksfetch.IsOptInIssuer(issuerURL, local.Issuer, local.Enabled) {
+		signer, err := oidcissuer.Open(local.DataRoot)
+		if err != nil {
+			return nil, newError(CodeInvalidIdentityToken, "in-process JWKS unavailable")
+		}
+		body, err := signer.PublicJWKS()
+		if err != nil {
+			return nil, newError(CodeInvalidIdentityToken, "in-process JWKS unavailable")
+		}
+		return body, nil
+	}
+	if jwksfetch.IsLabCognitoIssuer(issuerURL) {
+		return nil, newError(CodeInvalidIdentityToken, "lab Cognito issuer requires in-process JWKS path")
+	}
+	body, err := jwksfetch.FetchRemoteJWKS(issuerURL, httpClient)
+	if err != nil {
+		return nil, newError(CodeInvalidIdentityToken, "JWKS unreachable; assertion rejected")
+	}
+	return body, nil
 }
 
 func validateWebIdentityClaims(claimsMap map[string]any, issuerURL, clientID string, now time.Time) (OIDCClaims, error) {

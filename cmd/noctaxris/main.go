@@ -134,6 +134,9 @@ func seedIdPFromConfig(st *store.Store, cfg config.Config) error {
 		if err := validate.OIDCIssuerURL(cfg.OIDCIssuerURL); err != nil {
 			return fmt.Errorf("NOCTAXRIS_OIDC_ISSUER_URL: %w", err)
 		}
+		if strings.TrimSpace(cfg.OIDCClientID) == "" && cfg.OIDCIssuerEnable {
+			return nil
+		}
 		if err := validate.OIDCClientID(cfg.OIDCClientID); err != nil {
 			return fmt.Errorf("NOCTAXRIS_OIDC_CLIENT_ID: %w", err)
 		}

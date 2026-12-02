@@ -19,6 +19,10 @@ const (
 	// EnvHostAllowlist is a comma-separated host allowlist used only when remote JWKS is enabled.
 	// Entries are host or host:port (no scheme). Empty allowlist means no remote hosts are accepted.
 	EnvHostAllowlist = "NOCTAXRIS_JWKS_HOST_ALLOWLIST"
+	// EnvOIDCIssuerEnable turns on the in-process OIDC issuer (default off).
+	EnvOIDCIssuerEnable = "NOCTAXRIS_OIDC_ISSUER_ENABLE"
+	// EnvOIDCIssuerURL is the configured in-process issuer URL.
+	EnvOIDCIssuerURL = "NOCTAXRIS_OIDC_ISSUER_URL"
 
 	labCognitoIssuerPrefix = "http://127.0.0.1:4566/cognito-idp/"
 )
@@ -57,14 +61,34 @@ func RemoteAllowed() bool {
 	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
 }
 
+// IsOptInIssuer reports whether issuer is the enabled in-process OIDC issuer.
+// Comparison ignores a trailing slash. enabled false never matches.
+func IsOptInIssuer(issuer, configured string, enabled bool) bool {
+	if !enabled {
+		return false
+	}
+	a := strings.TrimRight(strings.TrimSpace(issuer), "/")
+	b := strings.TrimRight(strings.TrimSpace(configured), "/")
+	return a != "" && strings.EqualFold(a, b)
+}
+
+func optInIssuerFromEnv(issuer string) bool {
+	return IsOptInIssuer(issuer, os.Getenv(EnvOIDCIssuerURL), envFlagOn(os.Getenv(EnvOIDCIssuerEnable)))
+}
+
+func envFlagOn(v string) bool {
+	return strings.EqualFold(v, "1") || strings.EqualFold(v, "true")
+}
+
 // ValidateIssuerForConfig rejects non-lab issuers unless remote JWKS is explicitly enabled
 // and the issuer host passes the remote allowlist (no private/link-local/metadata).
+// The opt-in in-process issuer is accepted the same way as lab Cognito: it is not a remote fetch.
 func ValidateIssuerForConfig(issuer string) error {
 	issuer = strings.TrimRight(strings.TrimSpace(issuer), "/")
 	if issuer == "" {
 		return fmt.Errorf("jwksfetch: issuer required")
 	}
-	if IsLabCognitoIssuer(issuer) {
+	if IsLabCognitoIssuer(issuer) || optInIssuerFromEnv(issuer) {
 		return nil
 	}
 	if !RemoteAllowed() {
@@ -82,6 +106,9 @@ func FetchRemoteJWKS(issuer string, client *http.Client) ([]byte, error) {
 	}
 	if IsLabCognitoIssuer(issuer) {
 		return nil, fmt.Errorf("jwksfetch: lab Cognito issuer must use in-process JWKS")
+	}
+	if optInIssuerFromEnv(issuer) {
+		return nil, fmt.Errorf("jwksfetch: in-process OIDC issuer must use in-process JWKS")
 	}
 	if client == nil {
 		client = secureJWKSClient()

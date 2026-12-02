@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strings"
 
@@ -54,8 +55,13 @@ type Config struct {
 	// Optional IdP bootstrap for STS federation (fail-closed when unset).
 	SAMLIdPMetadataPath string
 	SAMLIdPName         string
-	OIDCIssuerURL       string
-	OIDCClientID        string
+	// OIDCIssuerEnable serves an in-process OIDC issuer
+	// (NOCTAXRIS_OIDC_ISSUER_ENABLE=1 or true). Default false: routes are not registered.
+	OIDCIssuerEnable bool
+	// OIDCIssuerURL is the issuer URL. With OIDCClientID it seeds an IAM OIDC provider.
+	// When OIDCIssuerEnable is set, this URL is the in-process issuer and is required.
+	OIDCIssuerURL string
+	OIDCClientID  string
 	// HTTPAPIAllowSetCookie permits Set-Cookie on HTTP API Lambda proxy responses
 	// (NOCTAXRIS_HTTP_API_ALLOW_SET_COOKIE=1). Default strips Set-Cookie.
 	HTTPAPIAllowSetCookie bool
@@ -138,6 +144,7 @@ func LoadFromEnv() (Config, error) {
 		LambdaEndpointURL:   getenv("NOCTAXRIS_LAMBDA_ENDPOINT_URL", ""),
 		SAMLIdPMetadataPath: getenv("NOCTAXRIS_SAML_IDP_METADATA", ""),
 		SAMLIdPName:         getenv("NOCTAXRIS_SAML_IDP_NAME", "default"),
+		OIDCIssuerEnable:    envTruthy("NOCTAXRIS_OIDC_ISSUER_ENABLE"),
 		OIDCIssuerURL:       getenv("NOCTAXRIS_OIDC_ISSUER_URL", ""),
 		OIDCClientID:        getenv("NOCTAXRIS_OIDC_CLIENT_ID", ""),
 		HTTPAPIAllowSetCookie: strings.EqualFold(os.Getenv("NOCTAXRIS_HTTP_API_ALLOW_SET_COOKIE"), "1") ||
@@ -193,12 +200,23 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("NOCTAXRIS_ROOT_ACCESS_KEY_ID: %w", err)
 		}
 	}
+	if cfg.OIDCIssuerEnable && strings.TrimSpace(cfg.OIDCIssuerURL) == "" {
+		return Config{}, fmt.Errorf("NOCTAXRIS_OIDC_ISSUER_ENABLE requires NOCTAXRIS_OIDC_ISSUER_URL")
+	}
 	if cfg.OIDCIssuerURL != "" {
-		if err := validate.OIDCIssuerURL(cfg.OIDCIssuerURL); err != nil {
+		var err error
+		if cfg.OIDCIssuerEnable {
+			err = validateOptInIssuerURL(cfg.OIDCIssuerURL)
+		} else {
+			err = validate.OIDCIssuerURL(cfg.OIDCIssuerURL)
+		}
+		if err != nil {
 			return Config{}, fmt.Errorf("NOCTAXRIS_OIDC_ISSUER_URL: %w", err)
 		}
-		if err := validate.OIDCClientID(cfg.OIDCClientID); err != nil {
-			return Config{}, fmt.Errorf("NOCTAXRIS_OIDC_CLIENT_ID: %w", err)
+		if !cfg.OIDCIssuerEnable || strings.TrimSpace(cfg.OIDCClientID) != "" {
+			if err := validate.OIDCClientID(cfg.OIDCClientID); err != nil {
+				return Config{}, fmt.Errorf("NOCTAXRIS_OIDC_CLIENT_ID: %w", err)
+			}
 		}
 	}
 	if cfg.SAMLIdPName != "" && cfg.SAMLIdPName != "default" {
@@ -217,6 +235,26 @@ func LoadFromEnv() (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func validateOptInIssuerURL(raw string) error {
+	if err := validate.OIDCIssuerURL(raw); err != nil {
+		return err
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if u.User != nil {
+		return fmt.Errorf("userinfo is not allowed")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("query and fragment are not allowed")
+	}
+	if strings.Contains(u.Path, "..") || strings.Contains(u.EscapedPath(), "..") {
+		return fmt.Errorf("path must not contain ..")
+	}
+	return nil
 }
 
 func getenv(key, fallback string) string {

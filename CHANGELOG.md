@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Cognito identity pools: `GetId` and `GetCredentialsForIdentity` are unsigned. An unauthenticated role is minted only when that pool allows it and has a role in the same account. A login token is checked against the user pool JWKS.
+- ECR `GetDownloadUrlForLayer` returns a short-lived blob URL. `BatchGetImage` returns the manifest body. A tag can point at a manifest list, and a digest fetch returns that object's media type.
 - API Gateway REST invoke returns `{"message":"Forbidden"}` for a missing or invalid API key. A usage plan throttle or quota returns `{"message":"Limit Exceeded"}`.
 - IAM users can hold two access keys. A third `CreateAccessKey` returns `LimitExceeded`.
 - KMS authorization fills `kms:ResourceAliases` from the key's aliases.

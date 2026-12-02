@@ -75,6 +75,8 @@ type Server struct {
 
 	clockMu       sync.RWMutex
 	clockOverride *time.Time
+
+	oidcKeys oidcKeyCache
 }
 
 type awsError struct {
@@ -257,6 +259,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Issuer routes are unregistered (404) unless NOCTAXRIS_OIDC_ISSUER_ENABLE is on.
+	// POST /token falls through so SigV4 runs. Discovery and JWKS are served here.
+	if s.serveOIDCIssuerEarly(w, r) {
+		return
+	}
+
 	if isRegistryV2Path(r.URL.Path) {
 		s.handleRegistryV2(w, r)
 		return
@@ -366,6 +374,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if r.URL.Path == standaloneSeedPath {
 		s.handleSeedStandalone(w, r, body, requestID, eventID, verified, readOnly)
+		return
+	}
+	if s.isOIDCIssuerMint(r) {
+		s.handleOIDCIssuerMint(w, r, body, requestID, eventID, verified, readOnly)
 		return
 	}
 

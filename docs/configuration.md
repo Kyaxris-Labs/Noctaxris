@@ -17,8 +17,9 @@ All settings come from environment variables. Defaults favor a locked-down local
 | `NOCTAXRIS_ACCOUNT_ID` | `000000000001` | 12-character account id |
 | `NOCTAXRIS_SAML_IDP_METADATA` | empty | Path to SAML IdP metadata XML. When set, seeded into the store at startup for `AssumeRoleWithSAML`. |
 | `NOCTAXRIS_SAML_IDP_NAME` | `default` | SAML provider name used when seeding metadata |
-| `NOCTAXRIS_OIDC_ISSUER_URL` | empty | OIDC issuer URL. When set with client id, seeded for `AssumeRoleWithWebIdentity`. |
-| `NOCTAXRIS_OIDC_CLIENT_ID` | empty | OIDC audience / client id (required if issuer URL is set) |
+| `NOCTAXRIS_OIDC_ISSUER_ENABLE` | empty (off) | Set to `1` or `true` (any case) to serve an in-process OIDC issuer. Unset, empty, or any other value leaves discovery, JWKS, and token routes unregistered (404 before SigV4), even when `NOCTAXRIS_OIDC_ISSUER_URL` is set. |
+| `NOCTAXRIS_OIDC_ISSUER_URL` | empty | OIDC issuer URL. When set with a client id, seeded for `AssumeRoleWithWebIdentity`. When the issuer enable flag is on, this URL is the in-process issuer (`iss`, discovery, and the route prefix) and is required. Example: `https://ci.example/`. |
+| `NOCTAXRIS_OIDC_CLIENT_ID` | empty | OIDC audience / client id. Required when the issuer URL is set and the in-process issuer is off. Optional when the issuer is enabled and you do not want a startup provider seed. |
 | `NOCTAXRIS_DOCKER_HOST` | empty | Nested DinD engine URL (Compose sets `tcp://noctaxris-engine:2376`). Empty disables DinD compute for unit tests (Lambda and nested data engines). Rejects `unix://`, `npipe://`, and `docker.sock`. Must be the default engine URL or an entry in `NOCTAXRIS_DOCKER_HOST_ALLOWLIST`. |
 | `NOCTAXRIS_DOCKER_CERT_PATH` | empty | Directory with `ca.pem`, `cert.pem`, and `key.pem` for TLS to the engine (Compose sets `/certs/client`). Required whenever `NOCTAXRIS_DOCKER_HOST` is set. |
 | `NOCTAXRIS_DOCKER_HOST_ALLOWLIST` | empty | Comma-separated exact `tcp://` URLs allowed in addition to `tcp://noctaxris-engine:2376`. |
@@ -130,6 +131,16 @@ That user can call services in the new account. Cross-account S3, SQS, SNS, Lamb
 
 Placement, SCP and RCP inheritance, AssumeRoot, and Organizations membership: [organizations](services/organizations.md). IAM policy document reads: [iam](services/iam.md).
 
+### In-process OIDC issuer (`NOCTAXRIS_OIDC_ISSUER_ENABLE`)
+
+Off is the default. `GET /.well-known/openid-configuration`, `GET /.well-known/jwks.json`, and `POST /token` are not registered on the issuer URL path. Those paths return 404 before SigV4, including when `NOCTAXRIS_OIDC_ISSUER_URL` is set.
+
+`NOCTAXRIS_OIDC_ISSUER_ENABLE=1` or `true` (any case) serves that issuer on the API listener. The issuer URL is required. Its path is the route prefix. `https://ci.example/` uses `/.well-known/openid-configuration`, `/.well-known/jwks.json`, and `/token`. Discovery and JWKS are unsigned reads of the public key. `POST /token` runs after SigV4 and allows only a root key of management account `000000000001`. A root key of another account, or a key with `is_root` false, is AccessDenied. A method other than POST on the token path, or a method other than GET on the discovery and JWKS paths, returns 404 before SigV4.
+
+The token body is a JSON object with `sub` and `aud`. Both are required. Each is 1 to 128 characters from `A-Za-z0-9_.:@/-`. `iss` in the body is ignored. The token `iss` is the configured issuer URL. `exp` is one hour. The response carries `id_token` and `access_token` (RS256) plus `expires_in` 3600. One RSA key is generated per data root at `oidc-issuer.pem` with mode `0600`. The private key is not logged and is not returned by discovery or JWKS.
+
+`AssumeRoleWithWebIdentity` checks tokens for this issuer with that in-process key. Any other issuer still follows `NOCTAXRIS_ALLOW_REMOTE_JWKS` and `NOCTAXRIS_JWKS_HOST_ALLOWLIST`. Setting the issuer URL together with `NOCTAXRIS_OIDC_CLIENT_ID` still seeds an IAM OIDC provider at startup.
+
 Federation is fail-closed. If these are unset and no IdP rows exist in the store, SAML/OIDC STS APIs deny with AccessDenied / InvalidIdentityToken rather than accepting unsigned tokens.
 
 `NOCTAXRIS_ACCOUNT_ID`, root access key id, OIDC URL/client id, SAML provider name, and SAML metadata path are validated at startup (`internal/validate`). Invalid values fail process start.
@@ -139,6 +150,7 @@ Federation is fail-closed. If these are unset and no IdP rows exist in the store
 | Path | Role |
 |------|------|
 | `state.db` | SQLite accounts, users, keys, policies, roles, KMS, S3 bucket/object metadata, IdP config, Cognito pools, Gateway APIs, and other lab service rows |
+| `oidc-issuer.pem` | RS256 private key for the opt-in in-process OIDC issuer. Created on first use when `NOCTAXRIS_OIDC_ISSUER_ENABLE` is on. Mode `0600`. Not logged. |
 | `s3/` | Object bytes (path-style layout under account and bucket) |
 | `cloudtrail/events.jsonl` | Audit trail |
 | `bcm-exports/` | BCM Data Exports sample CSV/JSON under account folders |

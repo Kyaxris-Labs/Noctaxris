@@ -36,6 +36,8 @@ AssumeRole `Expiration` is wall-clock mint time plus `DurationSeconds` (default 
 
 `AssumeRoleWithSAML` / `AssumeRoleWithWebIdentity` match trust `Principal.Federated` against the IdP ARN (account-root `AWS` principals do not over-allow federation callers). SAML verify is a lab subset: SignedInfo RSA, Reference DigestValue over the Assertion with Signature removed, Conditions time window, and Audience matching metadata `entityID` (not exclusive C14N). Web identity trusts can Condition on `{issuer-host}:sub` / `:aud` and, for GitHub Actions issuers, `token.actions.githubusercontent.com:*` claim keys populated from the verified JWT. OIDC providers store the full `ClientIDList` (and thumbprints for honesty; JWKS verify does not check thumbprints).
 
+When `NOCTAXRIS_OIDC_ISSUER_ENABLE` is on, tokens whose issuer is `NOCTAXRIS_OIDC_ISSUER_URL` verify with the data-root RS256 key. Any other issuer still uses remote JWKS rules. The flag defaults off. See [configuration](../configuration.md) and [security-defaults](../security-defaults.md).
+
 ## How to verify / CLI smoke
 
 Shared Compose and env setup: [index.md](index.md#shared-verification). Create `LabRole` first (see [iam.md](iam.md)).

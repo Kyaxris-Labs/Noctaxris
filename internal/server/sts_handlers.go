@@ -555,7 +555,11 @@ func (s *Server) handleAssumeRoleWithWebIdentity(
 	if len(clientIDs) == 0 && idp.ClientID != "" {
 		clientIDs = []string{idp.ClientID}
 	}
-	claims, err := federation.VerifyWebIdentityJWTClients(token, idp.URL, clientIDs, nil)
+	claims, err := federation.VerifyWebIdentityJWTClientsLocal(token, idp.URL, clientIDs, nil, federation.LocalIssuer{
+		Enabled:  s.cfg.OIDCIssuerEnable,
+		Issuer:   s.cfg.OIDCIssuerURL,
+		DataRoot: s.cfg.DataRoot,
+	})
 	if err != nil {
 		code := federation.CodeInvalidIdentityToken
 		if fe, ok := err.(*federation.Error); ok {
