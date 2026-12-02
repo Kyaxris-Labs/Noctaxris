@@ -331,6 +331,9 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if isUnauthenticatedCognitoAction(action) {
 		// Cognito public IdP APIs (InitiateAuth, RevokeToken, MFA associate/verify/challenge); AWS CLI omits Authorization.
 		verified = &authn.Verified{Region: federationRegion(r), Service: "cognito-idp"}
+	} else if isUnauthenticatedCognitoIdentityAction(r, action) {
+		// GetId and GetCredentialsForIdentity are public. Pool configuration gates credentials.
+		verified = &authn.Verified{Region: federationRegion(r), Service: "cognito-identity"}
 	} else {
 		var err error
 		verified, err = authn.Verify(r, body, s.authClock(), sigv4Skew, s.lookupKey)
@@ -685,6 +688,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if verified.Service == "cognito-idp" || strings.HasPrefix(action, "cognito-idp:") {
 		s.handleCognito(w, r, body, requestID, eventID, action, verified, readOnly)
+		return
+	}
+
+	if verified.Service == "cognito-identity" || strings.HasPrefix(action, "cognito-identity:") {
+		s.handleCognitoIdentity(w, r, body, requestID, eventID, action, verified, readOnly)
 		return
 	}
 
@@ -1409,6 +1417,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		catalog.ActionAppSyncGetResolver, "GetResolver",
 		catalog.ActionAppSyncListResolvers, "ListResolvers":
 		s.handleAppSync(w, r, body, requestID, eventID, action, verified, readOnly)
+	case catalog.ActionCognitoIdentityCreateIdentityPool,
+		catalog.ActionCognitoIdentityDescribeIdentityPool,
+		catalog.ActionCognitoIdentityListIdentityPools,
+		catalog.ActionCognitoIdentityDeleteIdentityPool,
+		catalog.ActionCognitoIdentitySetIdentityPoolRoles,
+		catalog.ActionCognitoIdentityGetIdentityPoolRoles,
+		catalog.ActionCognitoIdentityGetId,
+		catalog.ActionCognitoIdentityGetCredentialsForIdentity:
+		s.handleCognitoIdentity(w, r, body, requestID, eventID, action, verified, readOnly)
 	case catalog.ActionCognitoCreateUserPool, "CreateUserPool",
 		catalog.ActionCognitoDescribeUserPool, "DescribeUserPool",
 		catalog.ActionCognitoUpdateUserPool, "UpdateUserPool",
@@ -2199,6 +2216,9 @@ func resolveAction(r *http.Request, body []byte) string {
 			return appsyncAction(short)
 		case strings.Contains(strings.ToLower(prefix), "apigateway"):
 			return apiGatewayV2Action(short)
+		case strings.Contains(strings.ToLower(prefix), "cognitoidentity") &&
+			!strings.Contains(strings.ToLower(prefix), "provider"):
+			return cognitoIdentityAction(short)
 		case strings.Contains(strings.ToLower(prefix), "cognito"):
 			return cognitoAction(short)
 		case strings.Contains(strings.ToLower(prefix), "cloudcontrol"),
@@ -2891,6 +2911,21 @@ func isUnauthenticatedSTSAction(action string) bool {
 	case catalog.ActionSTSAssumeRoleWithSAML, "AssumeRoleWithSAML",
 		catalog.ActionSTSAssumeRoleWithWebIdentity, "AssumeRoleWithWebIdentity":
 		return true
+	default:
+		return false
+	}
+}
+
+func isUnauthenticatedCognitoIdentityAction(r *http.Request, action string) bool {
+	switch action {
+	case catalog.ActionCognitoIdentityGetId, catalog.ActionCognitoIdentityGetCredentialsForIdentity:
+		return true
+	case "GetId", "GetCredentialsForIdentity":
+		if r == nil {
+			return false
+		}
+		target := strings.ToLower(r.Header.Get("X-Amz-Target"))
+		return strings.Contains(target, "cognitoidentity") && !strings.Contains(target, "provider")
 	default:
 		return false
 	}

@@ -25,11 +25,11 @@ const (
 )
 
 var (
-	ErrRepositoryAlreadyExists    = errors.New("RepositoryAlreadyExistsException")
-	ErrRepositoryNotFound         = errors.New("RepositoryNotFoundException")
-	ErrImageNotFound              = errors.New("ImageNotFoundException")
-	ErrInvalidAuthorizationToken  = errors.New("InvalidAuthorizationTokenException")
-	ErrExpiredAuthorizationToken  = errors.New("ExpiredAuthorizationTokenException")
+	ErrRepositoryAlreadyExists   = errors.New("RepositoryAlreadyExistsException")
+	ErrRepositoryNotFound        = errors.New("RepositoryNotFoundException")
+	ErrImageNotFound             = errors.New("ImageNotFoundException")
+	ErrInvalidAuthorizationToken = errors.New("InvalidAuthorizationTokenException")
+	ErrExpiredAuthorizationToken = errors.New("ExpiredAuthorizationTokenException")
 )
 
 // Repository is an ECR repository metadata row.
@@ -47,6 +47,9 @@ type Image struct {
 	ImageTags      []string
 	ManifestPath   string
 	ImagePushedAt  string
+	// ManifestBody is the manifest document loaded for a read response.
+	// It is not a database column.
+	ManifestBody string
 }
 
 const ecrSchema = `

@@ -579,6 +579,7 @@ func bootstrapServiceSchemas(db *sql.DB) error {
 		{"apigatewayv2", EnsureAPIGatewayV2Schema},
 		{"apigateway rest", EnsureAPIGatewayRESTSchema},
 		{"cognito", EnsureCognitoSchema},
+		{"cognito identity", EnsureCognitoIdentitySchema},
 		{"cloudcontrol", EnsureCloudControlSchema},
 		{"bcm export", EnsureBCMExportSchema},
 		{"budgets", EnsureBudgetsSchema},

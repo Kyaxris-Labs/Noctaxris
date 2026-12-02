@@ -2,6 +2,8 @@ package ecr_test
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,7 +55,35 @@ func TestECRJSON(t *testing.T) {
 	if err := json.Unmarshal(list, &listOut); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ecrsvc.BatchGetImageJSON([]store.Image{img}); err != nil {
+	img.ManifestPath = "ecr/manifests/not-the-body"
+	img.ManifestBody = `{"mediaType":"application/vnd.oci.image.index.v1+json","schemaVersion":2}`
+	batch, err := ecrsvc.BatchGetImageJSON([]store.Image{img})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batchOut map[string]any
+	if err := json.Unmarshal(batch, &batchOut); err != nil {
+		t.Fatal(err)
+	}
+	images, _ := batchOut["images"].([]any)
+	if len(images) != 1 {
+		t.Fatalf("images=%v", batchOut["images"])
+	}
+	entry, _ := images[0].(map[string]any)
+	if entry["imageManifest"] != img.ManifestBody {
+		t.Fatalf("imageManifest=%q", entry["imageManifest"])
+	}
+	if strings.Contains(fmt.Sprint(entry["imageManifest"]), "not-the-body") {
+		t.Fatal("imageManifest leaked the storage path")
+	}
+	if entry["imageManifestMediaType"] != "application/vnd.oci.image.index.v1+json" {
+		t.Fatalf("media type=%v", entry["imageManifestMediaType"])
+	}
+	id, _ := entry["imageId"].(map[string]any)
+	if id["imageDigest"] != img.ImageDigest || id["imageTag"] != "latest" {
+		t.Fatalf("imageId=%v", id)
+	}
+	if _, err := ecrsvc.GetDownloadURLForLayerJSON("http://127.0.0.1:4566/v2/000000000001/app/blobs/sha256:abc?token=sekrit", img.ImageDigest); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ecrsvc.BatchDeleteImageJSON([]store.Image{img}); err != nil {

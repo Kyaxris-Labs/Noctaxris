@@ -11,11 +11,15 @@ Lab-complete ECR core: repository CRUD, authorization tokens, repository policie
 | Repositories | `CreateRepository`, `DescribeRepositories`, `DeleteRepository` |
 | Auth | `GetAuthorizationToken` (base64 `AWS:password`, lab proxy endpoint on loopback) |
 | Repository policy | `GetRepositoryPolicy`, `SetRepositoryPolicy`, `DeleteRepositoryPolicy` |
-| Images | `PutImage`, `BatchGetImage`, `ListImages`, `BatchDeleteImage` |
-| Registry V2 | `GET /v2/`, blob upload (monolithic PUT or chunked `PATCH` then finalize `PUT` with `digest`), manifest GET/PUT/HEAD, tags list. `GET`/`POST` `/v2/token` returns Docker Registry token JSON (`token` / `access_token`) for the `GetAuthorizationToken` password. `WWW-Authenticate` Bearer realm points at `/v2/token` |
+| Images | `PutImage`, `BatchGetImage`, `ListImages`, `BatchDeleteImage`, `GetDownloadUrlForLayer` |
+| Registry V2 | `GET /v2/`, blob upload (monolithic PUT or chunked `PATCH` then finalize `PUT` with `digest`), manifest GET/PUT/HEAD, tags list. Manifest `Content-Type` is the stored `mediaType` (image manifest, manifest list, or OCI index). `GET`/`POST` `/v2/token` returns Docker Registry token JSON (`token` / `access_token`) for the `GetAuthorizationToken` password. `WWW-Authenticate` Bearer realm points at `/v2/token` |
 | DinD sync | On manifest PUT with a tag, pull the image into `noctaxris-engine` so ECS and Lambda Image paths can use lab registry refs |
 
-Repository URI for docker login and push: `127.0.0.1:4566/ACCOUNT/REPOSITORY` (account from `sts get-caller-identity`). Blobs and manifests persist under the data volume. Control-plane `PutImage` stores the manifest body at a relative path under the data root (same layout as Registry V2); tag GET refuses paths that escape the data root.
+Repository URI for docker login and push: `127.0.0.1:4566/ACCOUNT/REPOSITORY` (account from `sts get-caller-identity`). Blobs and manifests persist under the data volume. Control-plane `PutImage` stores the manifest body at a relative path under the data root (same layout as Registry V2). A manifest list (`application/vnd.docker.distribution.manifest.list.v2+json`) or OCI index (`application/vnd.oci.image.index.v1+json`) is stored by digest, and an `imageTag` points at that index. A platform manifest can be stored with `PutImage` and no tag, then fetched by digest. Tag GET returns that index and its media type when `Accept` includes an index or list type, including when a platform media type has a higher quality. Digest GET returns the object stored at that digest and its own media type. The registry does not choose a single platform from an index. Tag GET refuses paths that escape the data root.
+
+`BatchGetImage` returns `imageManifest` as the stored manifest document. `imageDigest` and `imageTag` stay on `imageId`. An `imageTag` that points at an index returns the index document. An `imageDigest` of a platform manifest returns that document.
+
+`GetDownloadUrlForLayer` returns `downloadUrl` for an uploaded blob at `http://<listen>/v2/<account>/<repository>/blobs/<digest>?token=<registry token>`. The token is issued with `IssueAuthorizationToken` and expires after 15 minutes. Blob GET and HEAD accept that query token. Other registry methods do not. A missing blob is `LayersNotFoundException` and does not include a URL.
 
 ### Authz notes
 
@@ -24,6 +28,8 @@ Repository-scoped APIs use `authorizeDataplaneOR` with the repository owner acco
 Registry V2 (`/v2/...`) validates the ECR authorization token, then runs the same `authorizeECR` dual-eval path as the JSON APIs for the mapped action (`PutImage`, `BatchGetImage`, `ListImages`, layer upload actions). Tokens issued for ECS/Batch/CodeBuild/Lambda Image pulls store an IAM role ARN as principal (not a bare service name) so Registry V2 can EvaluateFull. A principal that can only call `ecr:GetAuthorizationToken` cannot push or pull arbitrary repositories via the registry path.
 
 `GetAuthorizationToken` uses identity eval on `Resource: *`.
+
+`GetDownloadUrlForLayer` uses the same repository dual-eval as a blob read. The catalog action is `ecr:GetDownloadUrlForLayer` when that action is known, and `ecr:BatchGetImage` otherwise.
 
 `CreateRepository` uses identity `EvaluateFull` on the repository ARN (no policy yet).
 
@@ -74,5 +80,5 @@ aws ecr describe-repositories --registry-id ACCOUNT_B --repository-names "$REPO"
 ## Out of lab scope
 
 - Image scanning, replication, lifecycle policies, public galleries (out of lab scope; repo + Registry V2 + DinD sync cover lab Image/ECS pulls)
-- OCI referrers and multi-arch index depth beyond single manifest (out of lab scope)
+- OCI referrers (out of lab scope)
 - Fully rootless nested engine (out of lab scope; restricted DinD is the default; see [security-defaults.md](../security-defaults.md))

@@ -2837,6 +2837,38 @@
       "value": "cognito-idp:RespondToAuthChallenge"
     },
     {
+      "name": "ActionCognitoIdentityCreateIdentityPool",
+      "value": "cognito-identity:CreateIdentityPool"
+    },
+    {
+      "name": "ActionCognitoIdentityDescribeIdentityPool",
+      "value": "cognito-identity:DescribeIdentityPool"
+    },
+    {
+      "name": "ActionCognitoIdentityListIdentityPools",
+      "value": "cognito-identity:ListIdentityPools"
+    },
+    {
+      "name": "ActionCognitoIdentityDeleteIdentityPool",
+      "value": "cognito-identity:DeleteIdentityPool"
+    },
+    {
+      "name": "ActionCognitoIdentitySetIdentityPoolRoles",
+      "value": "cognito-identity:SetIdentityPoolRoles"
+    },
+    {
+      "name": "ActionCognitoIdentityGetIdentityPoolRoles",
+      "value": "cognito-identity:GetIdentityPoolRoles"
+    },
+    {
+      "name": "ActionCognitoIdentityGetId",
+      "value": "cognito-identity:GetId"
+    },
+    {
+      "name": "ActionCognitoIdentityGetCredentialsForIdentity",
+      "value": "cognito-identity:GetCredentialsForIdentity"
+    },
+    {
       "name": "ActionCloudControlCreateResource",
       "value": "cloudcontrol:CreateResource"
     },
@@ -4161,6 +4193,14 @@
     "codepipeline:ListPipelineExecutions",
     "codepipeline:PutApprovalResult",
     "codepipeline:StartPipelineExecution",
+    "cognito-identity:CreateIdentityPool",
+    "cognito-identity:DeleteIdentityPool",
+    "cognito-identity:DescribeIdentityPool",
+    "cognito-identity:GetCredentialsForIdentity",
+    "cognito-identity:GetId",
+    "cognito-identity:GetIdentityPoolRoles",
+    "cognito-identity:ListIdentityPools",
+    "cognito-identity:SetIdentityPoolRoles",
     "cognito-idp:AdminCreateUser",
     "cognito-idp:AdminDeleteUser",
     "cognito-idp:AdminDisableUser",
@@ -4923,7 +4963,7 @@
     "wafv2:UpdateIPSet",
     "wafv2:UpdateWebACL"
   ],
-  "count": 984,
+  "count": 992,
   "source": "Action* constants in actions.go",
-  "generated": "2026-12-02T14:24:09.733868+00:00"
+  "generated": "2026-12-02T14:47:45.898564+00:00"
 }

@@ -3,6 +3,7 @@ package ecr
 import (
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris/internal/store"
@@ -112,6 +113,7 @@ func ListImagesJSON(images []store.Image) ([]byte, error) {
 }
 
 // BatchGetImageJSON builds a BatchGetImage response.
+// imageManifest is the manifest document in ManifestBody, not the storage path.
 func BatchGetImageJSON(images []store.Image) ([]byte, error) {
 	entries := make([]map[string]any, 0, len(images))
 	for _, img := range images {
@@ -119,12 +121,38 @@ func BatchGetImageJSON(images []store.Image) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		entry["imageManifest"] = img.ManifestBody
+		if mt := manifestMediaType(img.ManifestBody); mt != "" {
+			entry["imageManifestMediaType"] = mt
+		}
 		entries = append(entries, entry)
 	}
 	return json.Marshal(map[string]any{
 		"images":   entries,
 		"failures": []any{},
 	})
+}
+
+// GetDownloadURLForLayerJSON builds a GetDownloadUrlForLayer response.
+func GetDownloadURLForLayerJSON(downloadURL, layerDigest string) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"downloadUrl": downloadURL,
+		"layerDigest": layerDigest,
+	})
+}
+
+func manifestMediaType(body string) string {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return ""
+	}
+	var doc struct {
+		MediaType string `json:"mediaType"`
+	}
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(doc.MediaType)
 }
 
 // BatchDeleteImageJSON builds a BatchDeleteImage response.
@@ -142,7 +170,7 @@ func repositoryJSON(repo store.Repository, registryID string) (map[string]any, e
 		return nil, err
 	}
 	return map[string]any{
-		"repositoryArn":    repo.ARN,
+		"repositoryArn":  repo.ARN,
 		"registryId":     registryID,
 		"repositoryName": repo.Name,
 		"repositoryUri":  repo.URI,

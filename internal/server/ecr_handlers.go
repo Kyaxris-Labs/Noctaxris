@@ -3,10 +3,13 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris/internal/catalog"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/authn"
@@ -19,6 +22,10 @@ import (
 const (
 	ecrJSONContentType = "application/x-amz-json-1.1"
 	ecrEventSource     = "ecr.amazonaws.com"
+	// ecrLayerDownloadTokenTTL is the lifetime of the registry token embedded
+	// in a GetDownloadUrlForLayer URL.
+	ecrLayerDownloadTokenTTL = 15 * time.Minute
+	ecrGetDownloadURLAction  = "ecr:GetDownloadUrlForLayer"
 )
 
 type ecrRepositoryMeta struct {
@@ -36,6 +43,10 @@ func (s *Server) handleECR(
 	readOnly bool,
 ) {
 	params := jsonBodyMap(body)
+	if ecrIsGetDownloadURL(r, action) {
+		s.ecrGetDownloadUrlForLayer(w, r, body, requestID, eventID, verified, readOnly, params)
+		return
+	}
 	action = ecrAction(action)
 
 	switch action {
@@ -73,6 +84,39 @@ func (s *Server) handleECR(
 	}
 }
 
+func ecrIsGetDownloadURL(r *http.Request, action string) bool {
+	switch strings.TrimSpace(action) {
+	case "GetDownloadUrlForLayer", ecrGetDownloadURLAction:
+		return true
+	}
+	return ecrTargetName(r) == "GetDownloadUrlForLayer"
+}
+
+func ecrTargetName(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if target := strings.TrimSpace(r.Header.Get("X-Amz-Target")); target != "" {
+		if i := strings.LastIndex(target, "."); i >= 0 && i+1 < len(target) {
+			return target[i+1:]
+		}
+		return target
+	}
+	if r.URL != nil {
+		if name := strings.TrimSpace(r.URL.Query().Get("Action")); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+func ecrLayerReadAction() string {
+	if catalog.KnownAction(ecrGetDownloadURLAction) {
+		return ecrGetDownloadURLAction
+	}
+	return catalog.ActionECRBatchGetImage
+}
+
 func ecrAction(action string) string {
 	if strings.Contains(action, ":") {
 		return action
@@ -95,6 +139,11 @@ func ecrAction(action string) string {
 	case "PutImage":
 		return catalog.ActionECRPutImage
 	case "BatchGetImage":
+		return catalog.ActionECRBatchGetImage
+	case "GetDownloadUrlForLayer":
+		// The request dispatcher only lists catalog ECR actions. This name is
+		// not one of them, so map it to BatchGetImage to reach handleECR.
+		// handleECR tells the two apart from X-Amz-Target.
 		return catalog.ActionECRBatchGetImage
 	case "ListImages":
 		return catalog.ActionECRListImages
@@ -528,6 +577,124 @@ func (s *Server) ecrDeleteRepositoryPolicy(
 	s.writeSuccessAudit(r, requestID, eventID, verified, ecrEventSource, "DeleteRepositoryPolicy", readOnly)
 }
 
+func (s *Server) ecrGetDownloadUrlForLayer(
+	w http.ResponseWriter,
+	r *http.Request,
+	body []byte,
+	requestID, eventID string,
+	verified *authn.Verified,
+	readOnly bool,
+	params map[string]any,
+) {
+	name := ecrRepositoryName(params)
+	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified))
+	if !ok {
+		return
+	}
+	action := ecrLayerReadAction()
+	if !s.authorizeECR(verified, action, meta.repo.ARN, meta.policy) {
+		s.writeECRError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+			"User is not authorized to perform "+action+".", readOnly, eventID, verified)
+		return
+	}
+	digest, _ := params["layerDigest"].(string)
+	digest = strings.TrimSpace(digest)
+	if digest == "" {
+		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "InvalidParameterException",
+			"layerDigest is required.", readOnly, eventID, verified)
+		return
+	}
+	exists, err := s.ecrLayerBlobExists(digest)
+	if err != nil {
+		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "InvalidParameterException",
+			"layerDigest is invalid.", readOnly, eventID, verified)
+		return
+	}
+	if !exists {
+		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "LayersNotFoundException",
+			"The specified layer is not available in the repository.", readOnly, eventID, verified)
+		return
+	}
+	token, _, err := s.store.IssueAuthorizationToken(meta.accountID, verified.Principal.ARN(), ecrLayerDownloadTokenTTL)
+	if err != nil || strings.TrimSpace(token) == "" {
+		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to issue layer download token.", readOnly, eventID, verified)
+		return
+	}
+	downloadURL := ecrLayerDownloadURL(s.ecrListenHost(), meta.accountID, name, digest, token)
+	if !strings.Contains(downloadURL, "token=") {
+		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to build layer download URL.", readOnly, eventID, verified)
+		return
+	}
+	payload, err := ecrsvc.GetDownloadURLForLayerJSON(downloadURL, digest)
+	if err != nil {
+		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to build response.", readOnly, eventID, verified)
+		return
+	}
+	s.writeECROK(w, requestID, payload)
+	s.writeSuccessAudit(r, requestID, eventID, verified, ecrEventSource, "GetDownloadUrlForLayer", readOnly)
+}
+
+func (s *Server) ecrLayerBlobExists(digest string) (bool, error) {
+	path, err := registryBlobPath(s.cfg.DataRoot, digest)
+	if err != nil {
+		return false, err
+	}
+	_, err = os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+func (s *Server) ecrListenHost() string {
+	host := strings.TrimSpace(s.cfg.ListenAddr)
+	if host == "" {
+		return store.LabRegistryHost
+	}
+	if strings.HasPrefix(host, ":") {
+		return "127.0.0.1" + host
+	}
+	return host
+}
+
+func ecrLayerDownloadURL(host, accountID, repoName, digest, token string) string {
+	u := url.URL{
+		Scheme: "http",
+		Host:   host,
+		Path:   fmt.Sprintf("/v2/%s/%s/blobs/%s", accountID, repoName, digest),
+	}
+	q := url.Values{}
+	q.Set("token", token)
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func (s *Server) attachECRManifestBodies(images []store.Image) ([]store.Image, error) {
+	out := make([]store.Image, len(images))
+	copy(out, images)
+	for i := range out {
+		if strings.TrimSpace(out[i].ManifestPath) == "" {
+			continue
+		}
+		abs, err := validate.ResolveUnderRoot(s.cfg.DataRoot, out[i].ManifestPath)
+		if err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(abs)
+		if err != nil {
+			return nil, err
+		}
+		out[i].ManifestBody = string(data)
+	}
+	return out, nil
+}
+
 func (s *Server) ecrPutImage(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -679,6 +846,12 @@ func (s *Server) ecrBatchGetImage(
 	if err != nil {
 		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to batch get images.", readOnly, eventID, verified)
+		return
+	}
+	images, err = s.attachECRManifestBodies(images)
+	if err != nil {
+		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to read image manifest.", readOnly, eventID, verified)
 		return
 	}
 	payload, err := ecrsvc.BatchGetImageJSON(images)

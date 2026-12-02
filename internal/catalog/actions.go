@@ -1023,6 +1023,18 @@ const (
 	ActionCognitoRespondToAuthChallenge           = "cognito-idp:RespondToAuthChallenge"
 )
 
+// Cognito Identity Pools actions.
+const (
+	ActionCognitoIdentityCreateIdentityPool        = "cognito-identity:CreateIdentityPool"
+	ActionCognitoIdentityDescribeIdentityPool      = "cognito-identity:DescribeIdentityPool"
+	ActionCognitoIdentityListIdentityPools         = "cognito-identity:ListIdentityPools"
+	ActionCognitoIdentityDeleteIdentityPool        = "cognito-identity:DeleteIdentityPool"
+	ActionCognitoIdentitySetIdentityPoolRoles      = "cognito-identity:SetIdentityPoolRoles"
+	ActionCognitoIdentityGetIdentityPoolRoles      = "cognito-identity:GetIdentityPoolRoles"
+	ActionCognitoIdentityGetId                     = "cognito-identity:GetId"
+	ActionCognitoIdentityGetCredentialsForIdentity = "cognito-identity:GetCredentialsForIdentity"
+)
+
 // Cloud Control API lab actions.
 const (
 	ActionCloudControlCreateResource           = "cloudcontrol:CreateResource"

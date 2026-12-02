@@ -32,6 +32,11 @@ const (
 	registryTokenPath    = "/v2/token"
 	maxRegistryBodyBytes = 16 << 20 // lab blob/manifest limit (matches S3 PutObject)
 	registryServiceName  = "ecr"
+
+	registryManifestV2MediaType   = "application/vnd.docker.distribution.manifest.v2+json"
+	registryManifestListMediaType = "application/vnd.docker.distribution.manifest.list.v2+json"
+	registryOCIManifestMediaType  = "application/vnd.oci.image.manifest.v1+json"
+	registryOCIIndexMediaType     = "application/vnd.oci.image.index.v1+json"
 )
 
 type registryRoute struct {
@@ -306,6 +311,16 @@ func principalFromARN(accountID, arn string) (identity.Principal, bool) {
 }
 
 func extractRegistryToken(r *http.Request) string {
+	if token := registryAuthorizationToken(r); token != "" {
+		return token
+	}
+	return registryBlobQueryToken(r)
+}
+
+func registryAuthorizationToken(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if auth == "" {
 		return ""
@@ -325,6 +340,22 @@ func extractRegistryToken(r *http.Request) string {
 		return strings.TrimSpace(auth[7:])
 	}
 	return ""
+}
+
+// registryBlobQueryToken accepts the short-lived token on a layer download URL.
+// It applies only to blob GET and HEAD so the token cannot authorize uploads.
+func registryBlobQueryToken(r *http.Request) string {
+	if r == nil || r.URL == nil {
+		return ""
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return ""
+	}
+	path := r.URL.Path
+	if !strings.Contains(path, "/blobs/") || strings.Contains(path, "/blobs/uploads/") {
+		return ""
+	}
+	return strings.TrimSpace(r.URL.Query().Get("token"))
 }
 
 func decodeBasicAuth(encoded string) (string, error) {
@@ -843,8 +874,13 @@ func (s *Server) getRegistryManifest(w http.ResponseWriter, r *http.Request, acc
 		s.writeRegistryError(w, http.StatusInternalServerError, "UNKNOWN", "internal error")
 		return
 	}
+	mediaType := registryStoredManifestMediaType(data)
+	if !isRegistryManifestDigest(reference) && !registryAcceptAllowsManifest(r.Header.Get("Accept"), mediaType) {
+		s.writeRegistryError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown")
+		return
+	}
 	w.Header().Set("Docker-Content-Digest", digest)
-	w.Header().Set("Content-Type", "application/vnd.docker.distribution.manifest.v2+json")
+	w.Header().Set("Content-Type", mediaType)
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
@@ -852,6 +888,88 @@ func (s *Server) getRegistryManifest(w http.ResponseWriter, r *http.Request, acc
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+func registryStoredManifestMediaType(data []byte) string {
+	var doc struct {
+		MediaType string `json:"mediaType"`
+	}
+	mt := ""
+	if err := json.Unmarshal(data, &doc); err == nil {
+		mt = strings.TrimSpace(doc.MediaType)
+	}
+	return safeRegistryManifestMediaType(mt)
+}
+
+func safeRegistryManifestMediaType(mt string) string {
+	switch mt {
+	case registryManifestV2MediaType, registryManifestListMediaType, registryOCIManifestMediaType, registryOCIIndexMediaType,
+		"application/vnd.docker.distribution.manifest.v1+json",
+		"application/vnd.docker.distribution.manifest.v1+prettyjws":
+		return mt
+	default:
+		if registryMediaTypeToken(mt) {
+			return mt
+		}
+		return registryManifestV2MediaType
+	}
+}
+
+func registryMediaTypeToken(mt string) bool {
+	if mt == "" || strings.ContainsAny(mt, " \r\n\t;") {
+		return false
+	}
+	slash := strings.Index(mt, "/")
+	if slash <= 0 || slash == len(mt)-1 || strings.Count(mt, "/") != 1 {
+		return false
+	}
+	if !strings.HasPrefix(mt, "application/vnd.") {
+		return false
+	}
+	for _, r := range mt {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '/' || r == '.' || r == '+' || r == '-' || r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isRegistryIndexMediaType(mt string) bool {
+	return mt == registryManifestListMediaType || mt == registryOCIIndexMediaType
+}
+
+// registryAcceptAllowsManifest reports whether a tag fetch may return the stored
+// manifest. An index is returned when Accept includes an index or list type.
+// A platform type with a higher quality does not select a child manifest.
+func registryAcceptAllowsManifest(accept, stored string) bool {
+	accept = strings.TrimSpace(accept)
+	if accept == "" {
+		return true
+	}
+	if acceptIncludesMediaType(accept, "*/*") || acceptIncludesMediaType(accept, stored) {
+		return true
+	}
+	if isRegistryIndexMediaType(stored) &&
+		(acceptIncludesMediaType(accept, registryManifestListMediaType) || acceptIncludesMediaType(accept, registryOCIIndexMediaType)) {
+		return true
+	}
+	return false
+}
+
+func acceptIncludesMediaType(accept, mediaType string) bool {
+	for _, part := range strings.Split(accept, ",") {
+		mt := strings.TrimSpace(part)
+		if i := strings.Index(mt, ";"); i >= 0 {
+			mt = strings.TrimSpace(mt[:i])
+		}
+		if strings.EqualFold(mt, mediaType) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) registrySyncToEngine(ctx context.Context, accountID, repoName, reference, authToken string) {
