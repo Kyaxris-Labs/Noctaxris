@@ -61,6 +61,14 @@ CREATE TABLE IF NOT EXISTS ec2_instances (
 );
 `
 
+// EC2InstanceARN is the instance ARN used for resource tags.
+func EC2InstanceARN(region, accountID, instanceID string) string {
+	if region == "" {
+		region = DefaultEC2Region
+	}
+	return fmt.Sprintf("arn:aws:ec2:%s:%s:instance/%s", region, accountID, instanceID)
+}
+
 // EC2Instance is a lab EC2 instance row (nested container-backed).
 type EC2Instance struct {
 	InstanceID         string

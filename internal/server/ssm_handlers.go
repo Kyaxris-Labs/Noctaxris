@@ -57,6 +57,18 @@ func (s *Server) handleSSM(
 		s.ssmGetCommandInvocation(w, r, body, requestID, eventID, verified, readOnly, params)
 	case catalog.ActionSSMListCommandInvocations:
 		s.ssmListCommandInvocations(w, r, body, requestID, eventID, verified, readOnly, params)
+	case catalog.ActionSSMCreateDocument:
+		s.ssmCreateDocument(w, r, body, requestID, eventID, verified, readOnly, params)
+	case catalog.ActionSSMGetDocument:
+		s.ssmGetDocument(w, r, body, requestID, eventID, verified, readOnly, params)
+	case catalog.ActionSSMDescribeDocument:
+		s.ssmDescribeDocument(w, r, body, requestID, eventID, verified, readOnly, params)
+	case catalog.ActionSSMListDocuments:
+		s.ssmListDocuments(w, r, body, requestID, eventID, verified, readOnly, params)
+	case catalog.ActionSSMDeleteDocument:
+		s.ssmDeleteDocument(w, r, body, requestID, eventID, verified, readOnly, params)
+	case catalog.ActionSSMDescribeInstanceInformation:
+		s.ssmDescribeInstanceInformation(w, r, body, requestID, eventID, verified, readOnly, params)
 	default:
 		s.writeSSMError(w, r, body, requestID, http.StatusNotImplemented, "InternalFailure",
 			"This SSM action is not implemented.", readOnly, eventID, verified)
@@ -96,6 +108,18 @@ func ssmAction(action string) string {
 		return catalog.ActionSSMGetCommandInvocation
 	case "ListCommandInvocations":
 		return catalog.ActionSSMListCommandInvocations
+	case "CreateDocument":
+		return catalog.ActionSSMCreateDocument
+	case "GetDocument":
+		return catalog.ActionSSMGetDocument
+	case "DescribeDocument":
+		return catalog.ActionSSMDescribeDocument
+	case "ListDocuments":
+		return catalog.ActionSSMListDocuments
+	case "DeleteDocument":
+		return catalog.ActionSSMDeleteDocument
+	case "DescribeInstanceInformation":
+		return catalog.ActionSSMDescribeInstanceInformation
 	default:
 		return action
 	}

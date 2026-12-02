@@ -20,8 +20,11 @@ const (
 	actionAppConfigStartDeployment = "appconfig:StartDeployment"
 	actionAppConfigGetDeployment   = "appconfig:GetDeployment"
 	actionAppConfigListDeployments = "appconfig:ListDeployments"
-)
 
+	// appConfigAllAtOnceStrategyID is the only built-in deployment strategy.
+	// An omitted DeploymentStrategyId still deploys immediately.
+	appConfigAllAtOnceStrategyID = "AppConfig.AllAtOnce"
+)
 
 func appconfigRegion(verified *authn.Verified) string {
 	if verified != nil && verified.Region != "" {
@@ -395,6 +398,12 @@ func (s *Server) appconfigStartDeployment(
 			"User is not authorized to perform appconfig:StartDeployment.", readOnly, eventID, verified)
 		return
 	}
+	strategyID := stringParam(params["DeploymentStrategyId"])
+	if strategyID != "" && strategyID != appConfigAllAtOnceStrategyID {
+		s.writeAppConfigError(w, r, body, requestID, http.StatusBadRequest, "BadRequestException",
+			"Unknown DeploymentStrategyId.", readOnly, eventID, verified)
+		return
+	}
 	dep, err := s.store.StartAppConfigDeployment(verified.AccountID, appID, envID, profileID, configVersion)
 	if errors.Is(err, store.ErrAppConfigNotFound) {
 		s.writeAppConfigError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
@@ -411,19 +420,23 @@ func (s *Server) appconfigStartDeployment(
 			"Unable to start deployment.", readOnly, eventID, verified)
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"Id":                       dep.DeploymentID,
-		"ApplicationId":            dep.ApplicationID,
-		"EnvironmentId":          dep.EnvironmentID,
-		"ConfigurationProfileId": dep.ProfileID,
-		"DeploymentNumber":       dep.DeploymentNumber,
+	resp := map[string]any{
+		"Id":                          dep.DeploymentID,
+		"ApplicationId":               dep.ApplicationID,
+		"EnvironmentId":               dep.EnvironmentID,
+		"ConfigurationProfileId":      dep.ProfileID,
+		"DeploymentNumber":            dep.DeploymentNumber,
 		"DeploymentDurationInMinutes": 0,
 		"FinalBakeTimeInMinutes":      0,
 		"GrowthType":                  "LINEAR",
 		"GrowthFactor":                100,
 		"State":                       dep.State,
 		"VersionLabel":                strconv.Itoa(dep.ConfigurationVersion),
-	})
+	}
+	if strategyID != "" {
+		resp["DeploymentStrategyId"] = strategyID
+	}
+	payload, _ := json.Marshal(resp)
 	s.writeAppConfigOK(w, requestID, payload)
 	s.writeSuccessAudit(r, requestID, eventID, verified, appconfigEventSource, "StartDeployment", readOnly)
 }
@@ -463,8 +476,8 @@ func (s *Server) appconfigGetDeployment(
 		return
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"Id":                       dep.DeploymentID,
-		"ApplicationId":            dep.ApplicationID,
+		"Id":                     dep.DeploymentID,
+		"ApplicationId":          dep.ApplicationID,
 		"EnvironmentId":          dep.EnvironmentID,
 		"ConfigurationProfileId": dep.ProfileID,
 		"DeploymentNumber":       dep.DeploymentNumber,

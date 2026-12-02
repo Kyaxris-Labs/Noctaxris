@@ -14,7 +14,7 @@ Applications, environments, hosted configuration profiles, synchronous deploymen
 | Read | `GetConfiguration` |
 | AppConfigData | `StartConfigurationSession`, `GetLatestConfiguration` |
 
-Hosted content is stored as opaque bytes with a content type. `StartDeployment` records a deployment as `DEPLOYED` immediately (no strategy or validator simulation). `GetConfiguration` and AppConfigData `GetLatestConfiguration` return the **deployed** version for that environment and profile, not the newest hosted version that was never deployed.
+Hosted content is stored as opaque bytes with a content type. `StartDeployment` accepts `DeploymentStrategyId`. The only built-in id is `AppConfig.AllAtOnce`. An unknown id is `BadRequestException` and does not change the deployed version. An omitted id, or `AppConfig.AllAtOnce`, records the deployment as `DEPLOYED` immediately. `GetConfiguration` and AppConfigData `GetLatestConfiguration` return the **deployed** version for that environment and profile, not the newest hosted version that was never deployed. After a successful deployment, `GetLatestConfiguration` returns that version's content.
 
 ### Authz notes
 
@@ -69,6 +69,6 @@ aws appconfigdata get-latest-configuration \
 
 ## Not yet / deferred
 
-- Deployment strategies, validators, extensions (beyond immediate deploy)
+- Deployment strategies other than `AppConfig.AllAtOnce`, validators, extensions (beyond immediate deploy)
 - Feature flags profile type depth
 - Cross-environment deployment orchestration beyond per-env pointers

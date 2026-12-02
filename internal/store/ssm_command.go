@@ -19,6 +19,7 @@ const (
 	SSMCommandStatusSuccess    = "Success"
 	SSMCommandStatusFailed     = "Failed"
 	SSMCommandStatusTimedOut   = "TimedOut"
+	SSMCommandStatusCancelled  = "Cancelled"
 
 	SSMDefaultTimeoutSeconds = 3600
 	SSMMinTimeoutSeconds     = 30
@@ -448,10 +449,11 @@ func (s *Store) refreshSSMCommandStatus(accountID, region, commandID string) err
 	defer rows.Close()
 
 	completed := 0
-	errors := 0
+	errorsN := 0
 	pending := 0
 	inProgress := 0
 	timedOut := 0
+	cancelled := 0
 	for rows.Next() {
 		var st string
 		if err := rows.Scan(&st); err != nil {
@@ -462,11 +464,14 @@ func (s *Store) refreshSSMCommandStatus(accountID, region, commandID string) err
 			completed++
 		case SSMCommandStatusFailed:
 			completed++
-			errors++
+			errorsN++
 		case SSMCommandStatusTimedOut:
 			completed++
-			errors++
+			errorsN++
 			timedOut++
+		case SSMCommandStatusCancelled:
+			completed++
+			cancelled++
 		case SSMCommandStatusPending:
 			pending++
 		case SSMCommandStatusInProgress:
@@ -483,10 +488,12 @@ func (s *Store) refreshSSMCommandStatus(accountID, region, commandID string) err
 	switch {
 	case pending+inProgress > 0:
 		status = SSMCommandStatusInProgress
-	case timedOut > 0 && errors == timedOut && completed == timedOut:
+	case timedOut > 0 && errorsN == timedOut && completed == timedOut:
 		status = SSMCommandStatusTimedOut
-	case errors > 0:
+	case errorsN > 0:
 		status = SSMCommandStatusFailed
+	case cancelled > 0 && cancelled == completed:
+		status = SSMCommandStatusCancelled
 	default:
 		status = SSMCommandStatusSuccess
 	}
@@ -495,7 +502,7 @@ func (s *Store) refreshSSMCommandStatus(accountID, region, commandID string) err
 		`UPDATE ssm_commands
 		 SET status = ?, status_details = ?, completed_count = ?, error_count = ?
 		 WHERE account_id = ? AND region = ? AND command_id = ?`,
-		status, status, completed, errors, accountID, region, commandID,
+		status, status, completed, errorsN, accountID, region, commandID,
 	)
 	if err != nil {
 		return fmt.Errorf("refresh ssm command status: update: %w", err)

@@ -41,11 +41,18 @@ func parseLabCodeBuildWebhookPath(path string) (accountID, projectName string, o
 }
 
 type labCodeBuildWebhookBody struct {
-	Event        string   `json:"event"`
-	HeadRef      string   `json:"headRef"`
-	HeadRefAlt   string   `json:"head_ref"`
-	FilePaths    []string `json:"filePaths"`
-	FilePathsAlt []string `json:"file_paths"`
+	Event            string          `json:"event"`
+	HeadRef          string          `json:"headRef"`
+	HeadRefAlt       string          `json:"head_ref"`
+	FilePaths        []string        `json:"filePaths"`
+	FilePathsAlt     []string        `json:"file_paths"`
+	ActorAccount     string          `json:"actorAccount"`
+	ActorAccountAlt  string          `json:"actor_account"`
+	HeadSha          string          `json:"headSha"`
+	HeadShaAlt       string          `json:"head_sha"`
+	Buildspec        string          `json:"buildspec"`
+	SourceArchive    json.RawMessage `json:"sourceArchive"`
+	SourceArchiveAlt json.RawMessage `json:"source_archive"`
 }
 
 func (b labCodeBuildWebhookBody) toEvent() store.CodeBuildWebhookEvent {
@@ -57,10 +64,24 @@ func (b labCodeBuildWebhookBody) toEvent() store.CodeBuildWebhookEvent {
 	if len(paths) == 0 {
 		paths = b.FilePathsAlt
 	}
+	actor := strings.TrimSpace(b.ActorAccount)
+	if actor == "" {
+		actor = strings.TrimSpace(b.ActorAccountAlt)
+	}
 	return store.CodeBuildWebhookEvent{
-		Event:     strings.TrimSpace(b.Event),
-		HeadRef:   head,
-		FilePaths: paths,
+		Event:        strings.TrimSpace(b.Event),
+		HeadRef:      head,
+		FilePaths:    paths,
+		ActorAccount: actor,
+	}
+}
+
+func isCodeBuildPullRequestEvent(event string) bool {
+	switch strings.ToUpper(strings.TrimSpace(event)) {
+	case "PULL_REQUEST_CREATED", "PULL_REQUEST_UPDATED":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -122,6 +143,13 @@ func (s *Server) handleLabCodeBuildWebhook(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Pull-request payloads may carry buildspec text. headSha and sourceArchive are
+	// optional. sourceArchive is not required and is not used as build input.
+	if isCodeBuildPullRequestEvent(ev.Event) && strings.TrimSpace(payload.Buildspec) != "" {
+		s.startLabCodeBuildPullRequest(w, r, accountID, projectName, payload.Buildspec)
+		return
+	}
+
 	// Match StartBuild: without DockerHost return 503 and do not create a build row.
 	if strings.TrimSpace(s.cfg.DockerHost) == "" {
 		w.Header().Set("Content-Type", "application/json")
@@ -149,6 +177,84 @@ func (s *Server) handleLabCodeBuildWebhook(w http.ResponseWriter, r *http.Reques
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"triggered":true,"error":"compute unavailable"}`))
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	builds, err := s.store.BatchGetCodeBuildBuilds(accountID, []string{b.ID})
+	if err != nil || len(builds) == 0 {
+		http.Error(w, "unable to load build", http.StatusInternalServerError)
+		return
+	}
+	startPayload, err := cbsvc.StartBuildJSON(builds[0])
+	if err != nil {
+		http.Error(w, "unable to build response", http.StatusInternalServerError)
+		return
+	}
+	var startObj map[string]any
+	if err := json.Unmarshal(startPayload, &startObj); err != nil {
+		http.Error(w, "unable to build response", http.StatusInternalServerError)
+		return
+	}
+	out := map[string]any{
+		"triggered": true,
+		"build":     startObj["build"],
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		http.Error(w, "unable to build response", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+// startLabCodeBuildPullRequest starts a build from the webhook buildspec under the
+// project service role. The nested runner is the same path StartBuild uses, so the
+// role environment is injected there. When compute is unavailable the build row is
+// kept and marked FAILED.
+func (s *Server) startLabCodeBuildPullRequest(w http.ResponseWriter, r *http.Request, accountID, projectName, buildspec string) {
+	spec := store.CodeBuildPullRequestBuildspec(buildspec)
+	b, err := s.store.StartCodeBuildBuild(accountID, store.DefaultCodeBuildRegion, store.StartCodeBuildBuildOpts{
+		ProjectName:       projectName,
+		BuildspecOverride: spec,
+	})
+	if errors.Is(err, store.ErrCodeBuildProjectNotFound) {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, store.ErrCodeBuildInvalidInput) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		http.Error(w, "unable to start build", http.StatusInternalServerError)
+		return
+	}
+
+	if err := s.startCodeBuildContainer(r.Context(), accountID, b); err != nil {
+		_ = s.store.SetCodeBuildBuildRuntime(accountID, b.ID, "", store.CodeBuildStatusFailed, time.Now().UTC().Format(time.RFC3339))
+		if strings.Contains(err.Error(), "compute unavailable") {
+			status := store.CodeBuildStatusFailed
+			if builds, loadErr := s.store.BatchGetCodeBuildBuilds(accountID, []string{b.ID}); loadErr == nil && len(builds) > 0 && builds[0].BuildStatus != "" {
+				status = builds[0].BuildStatus
+			}
+			raw, marshalErr := json.Marshal(map[string]any{
+				"triggered":   true,
+				"error":       "compute unavailable",
+				"buildId":     b.ID,
+				"buildStatus": status,
+			})
+			if marshalErr != nil {
+				http.Error(w, "unable to build response", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write(raw)
 			return
 		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)

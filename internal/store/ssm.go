@@ -68,6 +68,9 @@ func EnsureSSMSchema(db *sql.DB) error {
 	if err := EnsureSSMCommandSchema(db); err != nil {
 		return err
 	}
+	if err := EnsureSSMDocumentSchema(db); err != nil {
+		return err
+	}
 	return nil
 }
 

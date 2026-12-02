@@ -26,9 +26,10 @@ type CodeBuildWebhookFilter struct {
 
 // CodeBuildWebhookEvent is a lab push/PR simulation payload used for filter matching.
 type CodeBuildWebhookEvent struct {
-	Event     string   // PUSH, PULL_REQUEST_CREATED, ...
-	HeadRef   string   // e.g. refs/heads/main
-	FilePaths []string // changed paths for FILE_PATH filters
+	Event        string   // PUSH, PULL_REQUEST_CREATED, ...
+	HeadRef      string   // e.g. refs/heads/main
+	FilePaths    []string // changed paths for FILE_PATH filters
+	ActorAccount string   // account id matched by ACTOR_ACCOUNT_ID
 }
 
 // CodeBuildWebhook is a lab webhook row for a project.
@@ -192,14 +193,14 @@ func validateCodeBuildFilterGroupsJSON(raw string) error {
 		for fi, f := range group {
 			typ := strings.ToUpper(strings.TrimSpace(f.Type))
 			switch typ {
-			case "EVENT", "HEAD_REF", "FILE_PATH":
+			case "EVENT", "HEAD_REF", "FILE_PATH", "ACTOR_ACCOUNT_ID":
 			default:
-				return fmt.Errorf("%w: filterGroups[%d][%d].type must be EVENT, HEAD_REF, or FILE_PATH", ErrCodeBuildInvalidInput, gi, fi)
+				return fmt.Errorf("%w: filterGroups[%d][%d].type must be EVENT, HEAD_REF, FILE_PATH, or ACTOR_ACCOUNT_ID", ErrCodeBuildInvalidInput, gi, fi)
 			}
 			if strings.TrimSpace(f.Pattern) == "" {
 				return fmt.Errorf("%w: filterGroups[%d][%d].pattern is required", ErrCodeBuildInvalidInput, gi, fi)
 			}
-			if typ == "HEAD_REF" || typ == "FILE_PATH" {
+			if typ == "HEAD_REF" || typ == "FILE_PATH" || typ == "ACTOR_ACCOUNT_ID" {
 				if _, err := regexp.Compile(f.Pattern); err != nil {
 					return fmt.Errorf("%w: filterGroups[%d][%d].pattern invalid regex: %v", ErrCodeBuildInvalidInput, gi, fi, err)
 				}
@@ -210,7 +211,7 @@ func validateCodeBuildFilterGroupsJSON(raw string) error {
 }
 
 // MatchCodeBuildWebhookFilters evaluates lab filterGroups (OR across groups, AND within).
-// Empty or missing groups match all events. Supported filter types: EVENT, HEAD_REF, FILE_PATH.
+// Empty or missing groups match all events. Supported filter types: EVENT, HEAD_REF, FILE_PATH, ACTOR_ACCOUNT_ID.
 func MatchCodeBuildWebhookFilters(filterGroupsJSON string, ev CodeBuildWebhookEvent) (bool, error) {
 	raw := strings.TrimSpace(filterGroupsJSON)
 	if raw == "" || raw == "null" {
@@ -283,7 +284,126 @@ func matchCodeBuildWebhookFilter(f CodeBuildWebhookFilter, ev CodeBuildWebhookEv
 			}
 		}
 		return false, nil
+	case "ACTOR_ACCOUNT_ID":
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return false, fmt.Errorf("ACTOR_ACCOUNT_ID pattern: %w", err)
+		}
+		return re.MatchString(ev.ActorAccount), nil
 	default:
 		return false, fmt.Errorf("unsupported filter type %q", f.Type)
 	}
+}
+
+// CodeBuildPullRequestBuildspec returns the buildspec a pull-request webhook should run.
+// When the text has a non-empty build phase, the result is JSON containing only that
+// phase so ExtractBuildspecCommands runs those commands. Otherwise the original text
+// is returned and the existing first-non-empty-phase extraction applies.
+func CodeBuildPullRequestBuildspec(buildspec string) string {
+	buildspec = strings.TrimSpace(buildspec)
+	if buildspec == "" {
+		return ""
+	}
+	if cmds, version, ok := codeBuildJSONPhaseCommands(buildspec, "build"); ok && len(cmds) > 0 {
+		if rewritten := codeBuildRewriteBuildPhase(version, cmds); rewritten != "" {
+			return rewritten
+		}
+	}
+	if !strings.HasPrefix(buildspec, "{") {
+		if cmds := codeBuildYAMLPhaseCommands(buildspec, "build"); len(cmds) > 0 {
+			if rewritten := codeBuildRewriteBuildPhase("0.2", cmds); rewritten != "" {
+				return rewritten
+			}
+		}
+	}
+	return buildspec
+}
+
+func codeBuildJSONPhaseCommands(buildspec, phaseName string) (cmds []string, version string, ok bool) {
+	if !strings.HasPrefix(buildspec, "{") {
+		return nil, "", false
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(buildspec), &doc); err != nil {
+		return nil, "", false
+	}
+	if v, _ := doc["version"].(string); strings.TrimSpace(v) != "" {
+		version = strings.TrimSpace(v)
+	}
+	phases, _ := doc["phases"].(map[string]any)
+	phase, _ := phases[phaseName].(map[string]any)
+	raw, _ := phase["commands"].([]any)
+	out := make([]string, 0, len(raw))
+	for _, c := range raw {
+		s, isString := c.(string)
+		if !isString {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out, version, true
+}
+
+func codeBuildYAMLPhaseCommands(buildspec, phaseName string) []string {
+	inPhase := false
+	phaseIndent := 0
+	inCommands := false
+	var out []string
+	for _, line := range strings.Split(buildspec, "\n") {
+		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if !inPhase {
+			if trim == phaseName+":" {
+				inPhase = true
+				phaseIndent = indent
+			}
+			continue
+		}
+		if indent <= phaseIndent {
+			break
+		}
+		if trim == "commands:" || strings.HasPrefix(trim, "commands:") {
+			inCommands = true
+			continue
+		}
+		if inCommands && strings.HasPrefix(trim, "- ") {
+			cmd := strings.TrimSpace(strings.TrimPrefix(trim, "- "))
+			cmd = trimCodeBuildYAMLScalar(cmd)
+			if cmd != "" {
+				out = append(out, cmd)
+			}
+		}
+	}
+	return out
+}
+
+func trimCodeBuildYAMLScalar(s string) string {
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
+			return s[1 : len(s)-1]
+		}
+	}
+	return s
+}
+
+func codeBuildRewriteBuildPhase(version string, cmds []string) string {
+	if strings.TrimSpace(version) == "" {
+		version = "0.2"
+	}
+	raw, err := json.Marshal(map[string]any{
+		"version": version,
+		"phases": map[string]any{
+			"build": map[string]any{"commands": cmds},
+		},
+	})
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }

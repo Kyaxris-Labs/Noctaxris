@@ -109,6 +109,93 @@ func TestAppConfigStartGetListDeployment(t *testing.T) {
 	}
 }
 
+func TestAppConfigDeploymentStrategyAndGetLatest(t *testing.T) {
+	srv, _, _ := newTestServerStore(t)
+	handler := srv.Handler()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	appID, envID, profileID, version := setupAppConfigDeployLab(t, handler, now)
+
+	omitted := mustAppConfigJSON(t, handler, "AmazonAppConfig.StartDeployment", "appconfig", map[string]any{
+		"ApplicationId":          appID,
+		"EnvironmentId":          envID,
+		"ConfigurationProfileId": profileID,
+		"ConfigurationVersion":   version,
+	}, now)
+	if omitted.Code != http.StatusOK || !strings.Contains(omitted.Body.String(), `"State":"DEPLOYED"`) {
+		t.Fatalf("omitted strategy status=%d body=%q", omitted.Code, omitted.Body.String())
+	}
+	if strings.Contains(omitted.Body.String(), "DeploymentStrategyId") {
+		t.Fatalf("omitted strategy should not invent an id body=%q", omitted.Body.String())
+	}
+	if got := appConfigLatest(t, handler, appID, envID, profileID, now); got != `{"flag":true}` {
+		t.Fatalf("latest after omitted deploy=%q", got)
+	}
+
+	hosted := mustAppConfigJSON(t, handler, "AmazonAppConfig.CreateHostedConfigurationVersion", "appconfig", map[string]any{
+		"ApplicationId":          appID,
+		"ConfigurationProfileId": profileID,
+		"ContentType":            "application/json",
+		"Content":                base64.StdEncoding.EncodeToString([]byte(`{"flag":false}`)),
+	}, now)
+	if hosted.Code != http.StatusOK {
+		t.Fatalf("CreateHostedConfigurationVersion status=%d body=%q", hosted.Code, hosted.Body.String())
+	}
+	var hostedOut map[string]any
+	_ = json.Unmarshal(hosted.Body.Bytes(), &hostedOut)
+	nextVersion := int(hostedOut["VersionNumber"].(float64))
+
+	unknown := mustAppConfigJSON(t, handler, "AmazonAppConfig.StartDeployment", "appconfig", map[string]any{
+		"ApplicationId":          appID,
+		"EnvironmentId":          envID,
+		"ConfigurationProfileId": profileID,
+		"ConfigurationVersion":   nextVersion,
+		"DeploymentStrategyId":   "AppConfig.Linear50PercentEvery30Seconds",
+	}, now)
+	if unknown.Code != http.StatusBadRequest || !strings.Contains(unknown.Body.String(), "BadRequestException") || !strings.Contains(unknown.Body.String(), "DeploymentStrategyId") {
+		t.Fatalf("unknown strategy status=%d body=%q", unknown.Code, unknown.Body.String())
+	}
+	if got := appConfigLatest(t, handler, appID, envID, profileID, now); got != `{"flag":true}` {
+		t.Fatalf("latest after rejected strategy=%q", got)
+	}
+
+	allAtOnce := mustAppConfigJSON(t, handler, "AmazonAppConfig.StartDeployment", "appconfig", map[string]any{
+		"ApplicationId":          appID,
+		"EnvironmentId":          envID,
+		"ConfigurationProfileId": profileID,
+		"ConfigurationVersion":   nextVersion,
+		"DeploymentStrategyId":   "AppConfig.AllAtOnce",
+	}, now)
+	if allAtOnce.Code != http.StatusOK || !strings.Contains(allAtOnce.Body.String(), `"DeploymentStrategyId":"AppConfig.AllAtOnce"`) || !strings.Contains(allAtOnce.Body.String(), `"State":"DEPLOYED"`) {
+		t.Fatalf("AllAtOnce status=%d body=%q", allAtOnce.Code, allAtOnce.Body.String())
+	}
+	if got := appConfigLatest(t, handler, appID, envID, profileID, now); got != `{"flag":false}` {
+		t.Fatalf("latest after AllAtOnce=%q", got)
+	}
+}
+
+func appConfigLatest(t *testing.T, handler http.Handler, appID, envID, profileID string, now time.Time) string {
+	t.Helper()
+	start := mustAppConfigJSON(t, handler, "AmazonAppConfigData.StartConfigurationSession", "appconfigdata", map[string]any{
+		"ApplicationIdentifier":          appID,
+		"EnvironmentIdentifier":          envID,
+		"ConfigurationProfileIdentifier": profileID,
+	}, now)
+	if start.Code != http.StatusOK {
+		t.Fatalf("StartConfigurationSession status=%d body=%q", start.Code, start.Body.String())
+	}
+	var startOut map[string]any
+	_ = json.Unmarshal(start.Body.Bytes(), &startOut)
+	token, _ := startOut["InitialConfigurationToken"].(string)
+	latest := mustAppConfigJSON(t, handler, "AmazonAppConfigData.GetLatestConfiguration", "appconfigdata", map[string]any{
+		"ConfigurationToken": token,
+	}, now)
+	if latest.Code != http.StatusOK {
+		t.Fatalf("GetLatestConfiguration status=%d body=%q", latest.Code, latest.Body.String())
+	}
+	return latest.Body.String()
+}
+
 func TestAppConfigStartDeploymentVersionString(t *testing.T) {
 	srv, _ := newTestServer(t)
 	handler := srv.Handler()

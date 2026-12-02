@@ -1145,6 +1145,30 @@
       "value": "ssm:ListCommandInvocations"
     },
     {
+      "name": "ActionSSMCreateDocument",
+      "value": "ssm:CreateDocument"
+    },
+    {
+      "name": "ActionSSMGetDocument",
+      "value": "ssm:GetDocument"
+    },
+    {
+      "name": "ActionSSMDescribeDocument",
+      "value": "ssm:DescribeDocument"
+    },
+    {
+      "name": "ActionSSMListDocuments",
+      "value": "ssm:ListDocuments"
+    },
+    {
+      "name": "ActionSSMDeleteDocument",
+      "value": "ssm:DeleteDocument"
+    },
+    {
+      "name": "ActionSSMDescribeInstanceInformation",
+      "value": "ssm:DescribeInstanceInformation"
+    },
+    {
       "name": "ActionSSMLabelParameterVersion",
       "value": "ssm:LabelParameterVersion"
     },
@@ -4892,15 +4916,21 @@
     "sqs:TagQueue",
     "sqs:UntagQueue",
     "ssm:AddTagsToResource",
+    "ssm:CreateDocument",
+    "ssm:DeleteDocument",
     "ssm:DeleteParameter",
+    "ssm:DescribeDocument",
+    "ssm:DescribeInstanceInformation",
     "ssm:DescribeParameters",
     "ssm:GetCommandInvocation",
+    "ssm:GetDocument",
     "ssm:GetParameter",
     "ssm:GetParameterHistory",
     "ssm:GetParameters",
     "ssm:GetParametersByPath",
     "ssm:LabelParameterVersion",
     "ssm:ListCommandInvocations",
+    "ssm:ListDocuments",
     "ssm:ListTagsForResource",
     "ssm:PutParameter",
     "ssm:RemoveTagsFromResource",
@@ -4963,7 +4993,7 @@
     "wafv2:UpdateIPSet",
     "wafv2:UpdateWebACL"
   ],
-  "count": 992,
+  "count": 998,
   "source": "Action* constants in actions.go",
-  "generated": "2026-12-02T14:47:45.898564+00:00"
+  "generated": "2026-12-02T15:13:26.052099+00:00"
 }

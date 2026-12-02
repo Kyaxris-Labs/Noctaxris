@@ -993,7 +993,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		catalog.ActionSSMRemoveTagsFromResource, "RemoveTagsFromResource",
 		catalog.ActionSSMSendCommand, "SendCommand",
 		catalog.ActionSSMGetCommandInvocation, "GetCommandInvocation",
-		catalog.ActionSSMListCommandInvocations, "ListCommandInvocations":
+		catalog.ActionSSMListCommandInvocations, "ListCommandInvocations",
+		catalog.ActionSSMCreateDocument, "CreateDocument",
+		catalog.ActionSSMGetDocument, "GetDocument",
+		catalog.ActionSSMDescribeDocument, "DescribeDocument",
+		catalog.ActionSSMListDocuments, "ListDocuments",
+		catalog.ActionSSMDeleteDocument, "DeleteDocument",
+		catalog.ActionSSMDescribeInstanceInformation, "DescribeInstanceInformation":
 		s.handleSSM(w, r, body, requestID, eventID, action, verified, readOnly)
 	case catalog.ActionSecretsCreateSecret, "CreateSecret",
 		catalog.ActionSecretsGetSecretValue, "GetSecretValue",

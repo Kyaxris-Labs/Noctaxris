@@ -4,7 +4,7 @@
 
 Lab-complete Parameter Store core: String, StringList, and SecureString parameters, Put/Get/GetParameters/Delete/Describe, version history with labels (`LabelParameterVersion` / `GetParameterHistory`), KMS encryption for SecureString via KeyId or lab `alias/aws/ssm`, and identity-only authz.
 
-Run Command lite: `SendCommand` / `GetCommandInvocation` / `ListCommandInvocations` for document `AWS-RunShellScript` against lab EC2 instances backed by nested DinD containers (`docker exec` via the compute client; no host `docker.sock`).
+Run Command: `SendCommand` / `GetCommandInvocation` / `ListCommandInvocations` for `AWS-RunShellScript` and stored Command documents against lab EC2 instances backed by nested DinD containers (`docker exec` via the compute client; no host `docker.sock`). `DescribeInstanceInformation` lists those instances.
 
 ## Implemented
 
@@ -17,7 +17,8 @@ Run Command lite: `SendCommand` / `GetCommandInvocation` / `ListCommandInvocatio
 | Hierarchy | `GetParametersByPath` with `Path`, optional `Recursive`, and `WithDecryption` |
 | KMS | Optional `KeyId` on Put. Defaults to lab `alias/aws/ssm` (per-account CMK seeded on first use) |
 | Describe filters | `ParameterFilters` with `Key=Name`, `Option=Equals` (exact name) or `BeginsWith` (optional; prefix), and `Values` |
-| Run Command lite | `SendCommand`, `GetCommandInvocation`, `ListCommandInvocations` |
+| Documents | `CreateDocument`, `GetDocument`, `DescribeDocument`, `ListDocuments`, `DeleteDocument` (JSON Command documents) |
+| Run Command | `SendCommand`, `GetCommandInvocation`, `ListCommandInvocations`, `DescribeInstanceInformation` |
 
 Parameter metadata lives in SQLite. Each `PutParameter` (including overwrite) appends a version row. SecureString values are sealed under the resolved CMK. Names normalize with a leading `/` when omitted.
 
@@ -32,22 +33,36 @@ Parameter metadata lives in SQLite. Each `PutParameter` (including overwrite) ap
 | Resolve | `GetParameter` / `GetParameters` accept `name:version`, `name:label`, or request fields `Version` / `Label`; response includes `Selector` when used |
 | History | `GetParameterHistory` lists versions oldest-first with `Labels` (and values when `WithDecryption` allows) |
 
-### Run Command lite
+### Documents
 
 | Item | Behavior |
 |------|----------|
-| Document | `AWS-RunShellScript` only |
-| Parameters | `Parameters.commands` string list (joined with newlines, run as `sh -c`) |
-| Targets | `InstanceIds` must exist in the lab EC2 store |
-| Executor | Resolve instance `ContainerID`; nested DinD `Exec`; capture stdout/stderr/exit; honor `TimeoutSeconds` (minimum 30, default 3600) |
-| Status | Invocation `Pending` → `InProgress` → `Success` / `Failed` / `TimedOut`; parent command counts refresh when invocations finish |
-| Authz | Identity `EvaluateFull` on `ssm:SendCommand`, `ssm:GetCommandInvocation`, and `ssm:ListCommandInvocations` (resource `*`) |
+| Create | JSON `Content` with a top-level `parameters` object (`type` `String` or `StringList`, `default` optional) and a `mainSteps` array. A step whose `action` or `type` is `aws:runShellScript` must include `inputs.runCommand` as an array of strings |
+| Built-in | `AWS-RunShellScript` is always listed and can be fetched. It cannot be deleted or replaced. SendCommand still uses `Parameters.commands` for that name |
+| Store | One version (`1`) per account and region. `GetDocument` returns the stored JSON. `DescribeDocument` returns metadata without the body |
 
-Instances without a running nested container fail the invocation (no SSM agent queue).
+`runCommand` strings may contain `{{ssm:parameter-name}}` and `{{ssm-secure:parameter-name}}`. Those are resolved at invocation, not at create.
+
+### Run Command
+
+| Item | Behavior |
+|------|----------|
+| Documents | `AWS-RunShellScript`, or a stored Command document name. A missing name is `InvalidDocument` |
+| Built-in parameters | `Parameters.commands` string list (joined with newlines, run as `sh -c`) |
+| Custom steps | `inputs.runCommand` strings from each `aws:runShellScript` step, in order, then the same `sh -c` |
+| Substitution | `{{ssm:name}}` and `{{ssm-secure:name}}` are replaced literally from Parameter Store as the caller (`ssm:GetParameter`, plus `kms:Decrypt` when the parameter is a SecureString). A missing parameter, a GetParameter deny, or a decrypt deny fails that invocation and does not exec. Values are not written to logs |
+| Targets | Each `InstanceId` is checked against the caller's identity policy for `ssm:SendCommand`. Condition keys `ssm:resourceTag/<key>` and `aws:ResourceTag/<key>` are set from tags on `arn:aws:ec2:region:account:instance/<id>` (resource tag store). A tag lookup error fails the call closed. If every target is denied, the call is `AccessDenied`. If some are denied, those invocations are `Failed` and are not executed |
+| Stopped | An instance whose state is `stopped` is not executed. The invocation is `Cancelled` with a status detail that names the state. The exec path still refuses any state other than `running` |
+| Executor | Resolve instance `ContainerID`; nested DinD `Exec`. Docker's multiplexed stream is split into stdout and stderr (`stdcopy`). `StandardOutputContent` and `StandardErrorContent` store those fields (truncated). If a caller only fills stdout, stderr stays empty. `TimeoutSeconds` minimum 30, default 3600 |
+| Instance list | `DescribeInstanceInformation` lists EC2 instances in the region: `PingStatus` `Online` when state is `running`, otherwise `Inactive`; `AgentVersion` `3.3.2299.0`; `PlatformType` `Linux`; `ComputerName`, `IPAddress`, and `Tags` |
+| Status | Invocation `Pending` → `InProgress` → `Success` / `Failed` / `TimedOut` / `Cancelled`; parent command counts refresh when invocations finish |
+| Authz | Identity `EvaluateFull` on the document, Run Command, and `ssm:DescribeInstanceInformation` actions |
+
+Instances without a running nested container fail the invocation (no SSM agent queue). Tag an instance with `tag:TagResources` on the EC2 instance ARN when a policy uses `ssm:resourceTag`.
 
 ### Authz notes
 
-SSM uses identity `EvaluateFull` on parameter ARNs (or `*` for `DescribeParameters` and Run Command). There is no parameter resource policy path. Org SCP/RCP filters apply. Permissions boundary and session intersect on the identity path.
+SSM uses identity `EvaluateFull` on parameter ARNs (or `*` for `DescribeParameters`, `ListDocuments`, and `DescribeInstanceInformation`). `SendCommand` is evaluated per instance ARN with that instance's tags in `ssm:resourceTag` and `aws:ResourceTag`. Document APIs use the document ARN. There is no parameter resource policy path. Org SCP/RCP filters apply. Permissions boundary and session intersect on the identity path.
 
 SecureString paths also call `EvaluateKMS` on the parameter CMK: `kms:Encrypt` on `PutParameter`, and `kms:Decrypt` on decrypted `GetParameter` / `GetParameters` / `GetParametersByPath` (`WithDecryption=true`). Seal/unseal and KMS authz bind EncryptionContext `PARAMETER_ARN` (parameter ARN). String parameters stay identity-only. An `ssm:GetParameter` Allow alone cannot decrypt a SecureString when KMS denies.
 
@@ -166,7 +181,7 @@ aws ssm get-parameter-history \
 aws ssm delete-parameter --name "$LABEL" --endpoint-url "$EP"
 ```
 
-Run Command lite (requires a running lab EC2 instance with a nested container):
+Run Command (requires a running lab EC2 instance with a nested container):
 
 ```bash
 IID=$(aws ec2 describe-instances --endpoint-url "$EP" \
@@ -184,17 +199,42 @@ aws ssm get-command-invocation \
   --command-id "$CMD" \
   --instance-id "$IID" \
   --endpoint-url "$EP"
+
+aws ssm describe-instance-information --endpoint-url "$EP"
+```
+
+Custom Command document (`{{ssm:name}}` is read from Parameter Store when the command runs):
+
+```bash
+aws ssm put-parameter \
+  --name /noctaxris-msg \
+  --value hello-doc \
+  --type String \
+  --endpoint-url "$EP"
+
+aws ssm create-document \
+  --name RunEcho \
+  --content '{"parameters":{"msg":{"type":"String"}},"mainSteps":[{"action":"aws:runShellScript","inputs":{"runCommand":["echo {{ssm:/noctaxris-msg}}"]}}]}' \
+  --document-type Command \
+  --endpoint-url "$EP"
+
+aws ssm send-command \
+  --document-name RunEcho \
+  --instance-ids "$IID" \
+  --timeout-seconds 60 \
+  --endpoint-url "$EP"
 ```
 
 ## Deferred depth
 
-- Additional SSM documents beyond `AWS-RunShellScript` (for example PowerShell)
+- PowerShell and step types other than `aws:runShellScript`
+- Document versions after `1`, YAML content, and sharing documents across accounts
 - SSM agent message queue / ec2messages path for instances without nested containers
 - `ListCommands`, `CancelCommand`, Output S3, CloudWatch Logs delivery
 - WorkingDirectory and other RunShellScript parameters beyond `commands`
 
 ## Out of lab scope
 
-- Full SSM SAR beyond the lab set (parameter policies, UnlabelParameterVersion, tags beyond Parameter resources, documents catalog, sessions, automation, associations, OpsCenter, full pagination parity)
+- Full SSM SAR beyond the lab set (parameter policies, UnlabelParameterVersion, sessions, automation, associations, OpsCenter, full pagination parity)
 - Cross-account parameter access beyond same-account lab paths (out of lab scope)
 - True AWS-owned `alias/aws/ssm` key (out of lab scope; lab convenience alias is a per-account CMK approximation)

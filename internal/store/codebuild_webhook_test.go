@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/Kyaxris-Labs/Noctaxris/internal/store"
@@ -66,6 +67,14 @@ func TestCodeBuildWebhookCRUDAndFilterValidation(t *testing.T) {
 	})
 	if !errors.Is(err, store.ErrCodeBuildInvalidInput) {
 		t.Fatalf("bad regex err=%v", err)
+	}
+	_, err = st.UpsertCodeBuildWebhook(account, store.CodeBuildWebhook{
+		ProjectName:      "wh-proj",
+		FilterGroupsJSON: `[[{"type":"ACTOR_ACCOUNT_ID","pattern":"("}]]`,
+		Secret:           "lab-secret",
+	})
+	if !errors.Is(err, store.ErrCodeBuildInvalidInput) {
+		t.Fatalf("bad actor regex err=%v", err)
 	}
 	_, err = st.UpsertCodeBuildWebhook(account, store.CodeBuildWebhook{
 		ProjectName:      "wh-proj",
@@ -169,5 +178,47 @@ func TestMatchCodeBuildWebhookFilters(t *testing.T) {
 	)
 	if err == nil {
 		t.Fatal("unsupported type must fail at match")
+	}
+
+	ev.ActorAccount = "111122223333"
+	ok, err = store.MatchCodeBuildWebhookFilters(
+		`[[{"type":"EVENT","pattern":"PUSH"},{"type":"ACTOR_ACCOUNT_ID","pattern":"22223333"}]]`,
+		ev,
+	)
+	if err != nil || !ok {
+		t.Fatalf("actor substring ok=%v err=%v", ok, err)
+	}
+	ok, err = store.MatchCodeBuildWebhookFilters(
+		`[[{"type":"EVENT","pattern":"PUSH"},{"type":"ACTOR_ACCOUNT_ID","pattern":"^9999"}]]`,
+		ev,
+	)
+	if err != nil || ok {
+		t.Fatalf("actor miss ok=%v err=%v", ok, err)
+	}
+}
+
+func TestCodeBuildPullRequestBuildspecPrefersBuildPhase(t *testing.T) {
+	jsonSpec := `{"version":"0.2","phases":{"install":{"commands":["echo install-skip"]},"build":{"commands":["echo pr-build","echo pr-second"]}}}`
+	got := store.CodeBuildPullRequestBuildspec(jsonSpec)
+	cmds := store.ExtractBuildspecCommands(got)
+	if len(cmds) != 2 || cmds[0] != "echo pr-build" || cmds[1] != "echo pr-second" {
+		t.Fatalf("json cmds=%q spec=%s", cmds, got)
+	}
+	if strings.Contains(got, "install-skip") {
+		t.Fatalf("install phase leaked into %s", got)
+	}
+
+	yamlSpec := "version: 0.2\nphases:\n  install:\n    commands:\n      - echo install-skip\n  build:\n    commands:\n      - echo yaml-build\n  post_build:\n    commands:\n      - echo post-skip\n"
+	got = store.CodeBuildPullRequestBuildspec(yamlSpec)
+	cmds = store.ExtractBuildspecCommands(got)
+	if len(cmds) != 1 || cmds[0] != "echo yaml-build" {
+		t.Fatalf("yaml cmds=%q spec=%s", cmds, got)
+	}
+
+	installOnly := `{"version":"0.2","phases":{"install":{"commands":["echo install-only"]}}}`
+	got = store.CodeBuildPullRequestBuildspec(installOnly)
+	cmds = store.ExtractBuildspecCommands(got)
+	if len(cmds) != 1 || cmds[0] != "echo install-only" {
+		t.Fatalf("fallback cmds=%q spec=%s", cmds, got)
 	}
 }

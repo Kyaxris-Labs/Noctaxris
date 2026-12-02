@@ -17,7 +17,7 @@ import (
 	"github.com/Kyaxris-Labs/Noctaxris/internal/store"
 )
 
-// ssmSendCommand implements AmazonSSM.SendCommand for AWS-RunShellScript via nested DinD exec.
+// ssmSendCommand implements AmazonSSM.SendCommand for AWS-RunShellScript and stored Command documents.
 func (s *Server) ssmSendCommand(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -27,22 +27,11 @@ func (s *Server) ssmSendCommand(
 	readOnly bool,
 	params map[string]any,
 ) {
-	if !s.authorizeSSM(verified, catalog.ActionSSMSendCommand, "*") {
-		s.writeSSMError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
-			"User is not authorized to perform ssm:SendCommand.", readOnly, eventID, verified)
-		return
-	}
-
 	documentName, _ := params["DocumentName"].(string)
 	documentName = strings.TrimSpace(documentName)
 	if documentName == "" {
 		s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "InvalidDocument",
 			"DocumentName is required.", readOnly, eventID, verified)
-		return
-	}
-	if documentName != store.SSMDocumentRunShellScript {
-		s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "InvalidDocument",
-			"Only document AWS-RunShellScript is supported.", readOnly, eventID, verified)
 		return
 	}
 
@@ -51,20 +40,6 @@ func (s *Server) ssmSendCommand(
 		s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "InvalidInstanceId",
 			"At least one InstanceId is required.", readOnly, eventID, verified)
 		return
-	}
-
-	region := s.ssmRegion(verified)
-	for _, id := range instanceIDs {
-		if _, err := s.store.GetEC2Instance(verified.AccountID, region, id); err != nil {
-			if errors.Is(err, store.ErrEC2NotFound) {
-				s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "InvalidInstanceId",
-					"Instance "+id+" does not exist.", readOnly, eventID, verified)
-				return
-			}
-			s.writeSSMError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to resolve instance.", readOnly, eventID, verified)
-			return
-		}
 	}
 
 	timeoutSeconds := ssmIntParam(params["TimeoutSeconds"], store.SSMDefaultTimeoutSeconds)
@@ -76,9 +51,76 @@ func (s *Server) ssmSendCommand(
 		return
 	}
 
+	region := s.ssmRegion(verified)
+	type ssmSendTarget struct {
+		id      string
+		allowed bool
+	}
+	targets := make([]ssmSendTarget, 0, len(instanceIDs))
+	denied := 0
+	for _, id := range instanceIDs {
+		_, getErr := s.store.GetEC2Instance(verified.AccountID, region, id)
+		if getErr != nil && !errors.Is(getErr, store.ErrEC2NotFound) {
+			s.writeSSMError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+				"Unable to resolve instance.", readOnly, eventID, verified)
+			return
+		}
+		resource := store.EC2InstanceARN(region, verified.AccountID, id)
+		var tags []store.ResourceTag
+		if getErr == nil {
+			var tagErr error
+			tags, tagErr = s.store.ListResourceTags(verified.AccountID, resource)
+			if tagErr != nil {
+				s.writeSSMError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+					"Unable to load instance tags.", readOnly, eventID, verified)
+				return
+			}
+		}
+		allowed := s.authorizeSSMInstance(verified, catalog.ActionSSMSendCommand, resource, tags)
+		if !allowed {
+			denied++
+			targets = append(targets, ssmSendTarget{id: id, allowed: false})
+			continue
+		}
+		if getErr != nil {
+			s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "InvalidInstanceId",
+				"Instance "+id+" does not exist.", readOnly, eventID, verified)
+			return
+		}
+		targets = append(targets, ssmSendTarget{id: id, allowed: true})
+	}
+	if denied == len(instanceIDs) {
+		s.writeSSMError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+			"User is not authorized to perform ssm:SendCommand.", readOnly, eventID, verified)
+		return
+	}
+
 	comment, _ := params["Comment"].(string)
 	docVersion, _ := params["DocumentVersion"].(string)
 	parameters := ssmParametersMap(params["Parameters"])
+
+	var templates []string
+	if documentName == store.SSMDocumentRunShellScript {
+		templates = parameters["commands"]
+	} else {
+		doc, err := s.store.GetSSMDocument(verified.AccountID, region, documentName)
+		if errors.Is(err, store.ErrSSMDocumentNotFound) {
+			s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "InvalidDocument",
+				"Document "+documentName+" does not exist.", readOnly, eventID, verified)
+			return
+		}
+		if err != nil {
+			s.writeSSMError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+				"Unable to load document.", readOnly, eventID, verified)
+			return
+		}
+		templates, err = store.SSMDocumentShellCommands(doc.Content)
+		if err != nil {
+			s.writeSSMError(w, r, body, requestID, http.StatusBadRequest, "InvalidDocumentContent",
+				err.Error(), readOnly, eventID, verified)
+			return
+		}
+	}
 
 	cmd, _, err := s.store.CreateSSMCommand(
 		verified.AccountID, region, documentName, docVersion, comment, parameters, instanceIDs, timeoutSeconds,
@@ -94,9 +136,33 @@ func (s *Server) ssmSendCommand(
 		return
 	}
 
-	for _, instanceID := range instanceIDs {
-		iid := instanceID
-		go s.runSSMDirectCommand(verified.AccountID, region, cmd.CommandID, iid, parameters, timeoutSeconds)
+	const deniedDetail = "not authorized to perform ssm:SendCommand for this instance"
+	for _, target := range targets {
+		if target.allowed {
+			continue
+		}
+		if err := s.store.UpdateSSMCommandInvocationStatus(
+			verified.AccountID, region, cmd.CommandID, target.id,
+			store.SSMCommandStatusFailed, deniedDetail, "", deniedDetail, 1, "", "",
+		); err != nil {
+			s.writeSSMError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+				"Unable to record command invocation.", readOnly, eventID, verified)
+			return
+		}
+	}
+
+	accountID := verified.AccountID
+	caller := *verified
+	commandID := cmd.CommandID
+	for _, target := range targets {
+		if !target.allowed {
+			continue
+		}
+		id := target.id
+		cmds := append([]string(nil), templates...)
+		go func(instanceID string, commandTemplates []string, who authn.Verified) {
+			s.runSSMDirectCommand(&who, accountID, region, commandID, instanceID, commandTemplates, timeoutSeconds)
+		}(id, cmds, caller)
 	}
 
 	payload, err := ssmsvc.SendCommandJSON(cmd)
@@ -189,17 +255,36 @@ func (s *Server) ssmListCommandInvocations(
 }
 
 func (s *Server) runSSMDirectCommand(
+	verified *authn.Verified,
 	accountID, region, commandID, instanceID string,
-	parameters map[string][]string,
+	templates []string,
 	timeoutSeconds int,
 ) {
 	start := time.Now().UTC().Format(time.RFC3339)
 	_ = s.store.MarkSSMCommandInvocationInProgress(accountID, region, commandID, instanceID, start)
 
-	commands := parameters["commands"]
-	result, status, errMsg := s.execSSMShellOnInstance(accountID, region, instanceID, commands, timeoutSeconds)
-	end := time.Now().UTC().Format(time.RFC3339)
+	inst, err := s.store.GetEC2Instance(accountID, region, instanceID)
+	if err != nil {
+		s.finishSSMInvocation(accountID, region, commandID, instanceID, store.SSMCommandStatusFailed,
+			"instance not found", "", "instance not found", 1, start)
+		return
+	}
+	if inst.StateName == store.EC2StateStopped {
+		detail := "instance is not running (state=" + inst.StateName + ")"
+		s.finishSSMInvocation(accountID, region, commandID, instanceID, store.SSMCommandStatusCancelled,
+			detail, "", "", -1, start)
+		return
+	}
 
+	commands, err := s.substituteSSMCommandTemplates(verified, templates)
+	if err != nil {
+		msg := err.Error()
+		s.finishSSMInvocation(accountID, region, commandID, instanceID, store.SSMCommandStatusFailed,
+			msg, "", msg, 1, start)
+		return
+	}
+
+	result, status, errMsg := s.execSSMShellOnInstance(accountID, region, instanceID, commands, timeoutSeconds)
 	stdout := result.Stdout
 	stderr := result.Stderr
 	code := result.ExitCode
@@ -213,8 +298,20 @@ func (s *Server) runSSMDirectCommand(
 			status = store.SSMCommandStatusFailed
 		}
 	}
+	detail := status
+	if errMsg != "" {
+		detail = errMsg
+	}
+	s.finishSSMInvocation(accountID, region, commandID, instanceID, status, detail, stdout, stderr, code, start)
+}
+
+func (s *Server) finishSSMInvocation(
+	accountID, region, commandID, instanceID, status, detail, stdout, stderr string,
+	code int, start string,
+) {
+	end := time.Now().UTC().Format(time.RFC3339)
 	_ = s.store.UpdateSSMCommandInvocationStatus(
-		accountID, region, commandID, instanceID, status, status, stdout, stderr, code, start, end,
+		accountID, region, commandID, instanceID, status, detail, stdout, stderr, code, start, end,
 	)
 }
 

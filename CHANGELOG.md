@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Opt-in OIDC issuer (`NOCTAXRIS_OIDC_ISSUER_ENABLE`, `NOCTAXRIS_OIDC_ISSUER_URL`). Discovery and JWKS are public when the flag is on. `POST /token` requires the management account root. `AssumeRoleWithWebIdentity` verifies that issuer in-process.
 - Cognito identity pools: `GetId` and `GetCredentialsForIdentity` are unsigned. An unauthenticated role is minted only when that pool allows it and has a role in the same account. A login token is checked against the user pool JWKS.
 - ECR `GetDownloadUrlForLayer` returns a short-lived blob URL. `BatchGetImage` returns the manifest body. A tag can point at a manifest list, and a digest fetch returns that object's media type.
 - API Gateway REST invoke returns `{"message":"Forbidden"}` for a missing or invalid API key. A usage plan throttle or quota returns `{"message":"Limit Exceeded"}`.
