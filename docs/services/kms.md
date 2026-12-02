@@ -27,6 +27,8 @@ KMS uses `EvaluateKMS`: for key-scoped operations, identity Allow alone is not e
 
 When the authorized resource is a KMS key ARN, `kms:ResourceAliases` is that key's alias names (`alias/<name>`), loaded from the alias table. The value is a list. A key with no aliases still sets an empty list, so `ForAnyValue` does not match. A policy that does not mention `kms:ResourceAliases` is unchanged.
 
+`Decrypt` may omit `KeyId`. The ciphertext carries the key id, and the response names the key that opened it. A caller who is allowed to decrypt and names a different key receives `IncorrectKeyException`. A caller who is denied `Decrypt` receives `AccessDeniedException` before that comparison. A mismatched `EncryptionContext` on the matching key remains `InvalidCiphertextException`.
+
 When `EncryptionContext` is present, request condition keys include `kms:EncryptionContext:<key>` for each pair and `kms:EncryptionContextKeys` (sorted, comma-joined). Ciphertext integrity binds the same map as AES-GCM AAD: a mismatched or omitted context fails decrypt with `InvalidCiphertextException`. Grants with EncryptionContext constraints match only when the request context satisfies Equals (exact map) or Subset (contains all pairs). `RevokeGrant` requires `KeyId` and removes the grant only on that CMK.
 
 Cross-account Encrypt and similar crypto APIs use a full key ARN. Both the caller identity policy and the trusting account key policy must Allow.

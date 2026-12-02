@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -29,7 +30,9 @@ type oidcDiscovery struct {
 }
 
 // serveOIDCIssuerEarly serves public discovery and JWKS, and 404s the issuer
-// paths when the flag is off. POST /token returns false so SigV4 can run.
+// paths when the flag is off. An unsigned POST /token is handled here only when
+// the CI mint flag is on. A request that carries Authorization returns false so
+// SigV4 and the root mint can run.
 func (s *Server) serveOIDCIssuerEarly(w http.ResponseWriter, r *http.Request) bool {
 	disc, jwks, token, ok := s.oidcIssuerPaths()
 	if !ok || (r.URL.Path != disc && r.URL.Path != jwks && r.URL.Path != token) {
@@ -44,6 +47,10 @@ func (s *Server) serveOIDCIssuerEarly(w http.ResponseWriter, r *http.Request) bo
 		return true
 	}
 	if r.Method == http.MethodPost && r.URL.Path == token {
+		if s.cfg.OIDCCIMint && strings.TrimSpace(r.Header.Get("Authorization")) == "" {
+			s.handleOIDCCIMint(w, r)
+			return true
+		}
 		return false
 	}
 	http.NotFound(w, r)
@@ -165,39 +172,7 @@ func (s *Server) handleOIDCIssuerMint(
 			verified.AccessKeyID, verified.AccountID, true)
 		return
 	}
-	signer, err := s.oidcSigningKey()
-	if err != nil {
-		s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-			"Unable to mint OIDC tokens.", readOnly, r, eventID,
-			verified.AccessKeyID, verified.AccountID, true)
-		return
-	}
-	// Wall clock. A clock override must not extend these tokens.
-	now := time.Now().UTC()
-	exp := now.Add(oidcTokenTTL).Unix()
-	iss := strings.TrimSpace(s.cfg.OIDCIssuerURL)
-	idTok, err := signer.SignClaims(map[string]any{
-		"iss":       iss,
-		"sub":       req.Sub,
-		"aud":       req.Aud,
-		"iat":       now.Unix(),
-		"exp":       exp,
-		"token_use": "id",
-	})
-	if err != nil {
-		s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-			"Unable to mint OIDC tokens.", readOnly, r, eventID,
-			verified.AccessKeyID, verified.AccountID, true)
-		return
-	}
-	accessTok, err := signer.SignClaims(map[string]any{
-		"iss":       iss,
-		"sub":       req.Sub,
-		"aud":       req.Aud,
-		"iat":       now.Unix(),
-		"exp":       exp,
-		"token_use": "access",
-	})
+	idTok, accessTok, err := s.issueOIDCTokenPair(req.Sub, req.Aud)
 	if err != nil {
 		s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to mint OIDC tokens.", readOnly, r, eventID,
@@ -205,6 +180,76 @@ func (s *Server) handleOIDCIssuerMint(
 		return
 	}
 	w.Header().Set(requestIDHeader, requestID)
+	writeOIDCTokenResponse(w, idTok, accessTok)
+}
+
+// handleOIDCCIMint issues only the configured subject and audience.
+// A body that names a different sub or aud is rejected and nothing is signed.
+func (s *Server) handleOIDCCIMint(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		writeOIDCRequestError(w, "invalid_request")
+		return
+	}
+	sub := s.cfg.OIDCCISub
+	aud := s.cfg.OIDCCIAud
+	if strings.TrimSpace(string(body)) != "" {
+		var req struct {
+			Sub string `json:"sub"`
+			Aud string `json:"aud"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeOIDCRequestError(w, "invalid_request")
+			return
+		}
+		if (req.Sub != "" && req.Sub != sub) || (req.Aud != "" && req.Aud != aud) {
+			writeOIDCRequestError(w, "invalid_request")
+			return
+		}
+	}
+	idTok, accessTok, err := s.issueOIDCTokenPair(sub, aud)
+	if err != nil {
+		writeOIDCIssuerUnavailable(w)
+		return
+	}
+	writeOIDCTokenResponse(w, idTok, accessTok)
+}
+
+func (s *Server) issueOIDCTokenPair(sub, aud string) (string, string, error) {
+	signer, err := s.oidcSigningKey()
+	if err != nil {
+		return "", "", err
+	}
+	// Wall clock. A clock override must not extend these tokens.
+	now := time.Now().UTC()
+	exp := now.Add(oidcTokenTTL).Unix()
+	iss := strings.TrimSpace(s.cfg.OIDCIssuerURL)
+	idTok, err := signer.SignClaims(map[string]any{
+		"iss":       iss,
+		"sub":       sub,
+		"aud":       aud,
+		"iat":       now.Unix(),
+		"exp":       exp,
+		"token_use": "id",
+	})
+	if err != nil {
+		return "", "", err
+	}
+	accessTok, err := signer.SignClaims(map[string]any{
+		"iss":       iss,
+		"sub":       sub,
+		"aud":       aud,
+		"iat":       now.Unix(),
+		"exp":       exp,
+		"token_use": "access",
+	})
+	if err != nil {
+		return "", "", err
+	}
+	return idTok, accessTok, nil
+}
+
+func writeOIDCTokenResponse(w http.ResponseWriter, idTok, accessTok string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -214,6 +259,13 @@ func (s *Server) handleOIDCIssuerMint(
 		"token_type":   "Bearer",
 		"expires_in":   int(oidcTokenTTL / time.Second),
 	})
+}
+
+func writeOIDCRequestError(w http.ResponseWriter, code string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
 }
 
 func validOIDCClaim(v string) bool {

@@ -270,6 +270,95 @@ func TestOIDCIssuerEnabledMintAndWebIdentity(t *testing.T) {
 	}
 }
 
+func TestOIDCCIMintIssuesConfiguredSubjectOnly(t *testing.T) {
+	const (
+		ciSub = "repo:pipeline/www:ref:refs/heads/main"
+		ciAud = "sts.amazonaws.com"
+	)
+	srv, st, _ := newTestServerStoreWith(t, func(cfg *config.Config) {
+		cfg.OIDCIssuerEnable = true
+		cfg.OIDCIssuerURL = oidcTestIssuer
+		cfg.OIDCCIMint = true
+		cfg.OIDCCISub = ciSub
+		cfg.OIDCCIAud = ciAud
+	})
+	handler := srv.Handler()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	emptyReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4566/token", nil)
+	emptyRec := httptest.NewRecorder()
+	handler.ServeHTTP(emptyRec, emptyReq)
+	if emptyRec.Code != http.StatusOK {
+		t.Fatalf("empty mint status=%d body=%q", emptyRec.Code, emptyRec.Body.String())
+	}
+	var minted struct {
+		IDToken   string `json:"id_token"`
+		ExpiresIn int    `json:"expires_in"`
+	}
+	if err := json.Unmarshal(emptyRec.Body.Bytes(), &minted); err != nil {
+		t.Fatal(err)
+	}
+	claims, err := jwtutil.PeekUnverifiedClaims(minted.IDToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jwtutil.ClaimString(claims, "sub") != ciSub || jwtutil.ClaimString(claims, "aud") != ciAud || jwtutil.ClaimString(claims, "iss") != oidcTestIssuer || minted.ExpiresIn != 3600 {
+		t.Fatalf("claims=%v expires=%d", claims, minted.ExpiresIn)
+	}
+	if strings.Contains(emptyRec.Body.String(), "PRIVATE KEY") {
+		t.Fatal("mint response leaked a private key")
+	}
+
+	forged := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4566/token", strings.NewReader(`{"sub":"repo:pipeline/other:ref:refs/heads/main","aud":"sts.amazonaws.com"}`))
+	forged.Header.Set("Content-Type", "application/json")
+	forgedRec := httptest.NewRecorder()
+	handler.ServeHTTP(forgedRec, forged)
+	if forgedRec.Code != http.StatusBadRequest || !strings.Contains(forgedRec.Body.String(), "invalid_request") || strings.Contains(forgedRec.Body.String(), "id_token") {
+		t.Fatalf("forged sub status=%d body=%q", forgedRec.Code, forgedRec.Body.String())
+	}
+
+	root := postOIDCMint(t, handler, testAccessKey, testSecret, []byte(`{"sub":"pipeline-bot","aud":"sts.amazonaws.com"}`), now)
+	if root.Code != http.StatusOK {
+		t.Fatalf("root mint status=%d body=%q", root.Code, root.Body.String())
+	}
+	var rootTok struct {
+		IDToken string `json:"id_token"`
+	}
+	if err := json.Unmarshal(root.Body.Bytes(), &rootTok); err != nil {
+		t.Fatal(err)
+	}
+	rootClaims, err := jwtutil.PeekUnverifiedClaims(rootTok.IDToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jwtutil.ClaimString(rootClaims, "sub") != "pipeline-bot" {
+		t.Fatalf("root mint sub=%v", rootClaims["sub"])
+	}
+
+	provARN, err := st.PutOIDCProvider(testAccountID, oidcTestIssuer, ciAud)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loose := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"` + provARN + `"},"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"ci.example:aud":"` + ciAud + `"},"StringLike":{"ci.example:sub":"repo:pipeline/*"}}}]}`
+	looseARN, err := st.CreateRole(testAccountID, "ci-publish", loose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okRec := postWebIdentity(t, handler, looseARN, minted.IDToken)
+	if okRec.Code != http.StatusOK || !strings.Contains(okRec.Body.String(), "<AccessKeyId>") {
+		t.Fatalf("loose assume status=%d body=%q", okRec.Code, okRec.Body.String())
+	}
+	strict := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"` + provARN + `"},"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"ci.example:aud":"` + ciAud + `","ci.example:sub":"repo:pipeline/other:ref:refs/heads/main"}}}]}`
+	strictARN, err := st.CreateRole(testAccountID, "ci-strict", strict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied := postWebIdentity(t, handler, strictARN, minted.IDToken)
+	if denied.Code == http.StatusOK {
+		t.Fatalf("strict role accepted the configured subject: %s", denied.Body.String())
+	}
+}
+
 func TestAssumeRolePrincipalArnStringLikeRoleChain(t *testing.T) {
 	srv, st, _ := newTestServerStore(t)
 	handler := srv.Handler()

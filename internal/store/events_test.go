@@ -146,6 +146,32 @@ func TestPutEventsMatchesRuleAndRecordsTargets(t *testing.T) {
 	if matches[0].RuleARN != wantRuleARN {
 		t.Fatalf("rule arn=%q want %q", matches[0].RuleARN, wantRuleARN)
 	}
+
+	miss, err := st.PutEvents(account, []store.PutEventsEntry{{
+		Source:     "noctaxris.lab",
+		DetailType: "other",
+		Detail:     `{"ok":true}`,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if miss.FailedEntryCount != 0 || miss.Entries[0].EventID == "" || miss.Entries[0].ErrorCode != "" {
+		t.Fatalf("near miss result=%+v", miss)
+	}
+	missed, err := st.GetPutEventsMatches(miss.Entries[0].EventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(missed) != 0 {
+		t.Fatalf("near miss matches=%+v", missed)
+	}
+	msgs, err := st.ReceiveMessages(account, "evt-match", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("queue messages=%d want the matching event only", len(msgs))
+	}
 }
 
 func TestPutEventsSkipsDisabledRule(t *testing.T) {

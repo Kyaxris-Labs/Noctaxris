@@ -37,6 +37,26 @@ func TestLoadFromEnvOIDCIssuerEnable(t *testing.T) {
 	if _, err := config.LoadFromEnv(); err == nil {
 		t.Fatal("path .. accepted")
 	}
+
+	t.Setenv("NOCTAXRIS_OIDC_ISSUER_URL", "https://ci.example/")
+	t.Setenv("NOCTAXRIS_OIDC_CI_MINT", "1")
+	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "NOCTAXRIS_OIDC_CI_SUB") {
+		t.Fatalf("mint without claims: %v", err)
+	}
+	t.Setenv("NOCTAXRIS_OIDC_ISSUER_ENABLE", "")
+	t.Setenv("NOCTAXRIS_OIDC_CI_SUB", "repo:pipeline/www:ref:refs/heads/main")
+	t.Setenv("NOCTAXRIS_OIDC_CI_AUD", "sts.amazonaws.com")
+	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "NOCTAXRIS_OIDC_ISSUER_ENABLE") {
+		t.Fatalf("mint without issuer: %v", err)
+	}
+	t.Setenv("NOCTAXRIS_OIDC_ISSUER_ENABLE", "1")
+	cfg, err = config.LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.OIDCCIMint || cfg.OIDCCISub != "repo:pipeline/www:ref:refs/heads/main" || cfg.OIDCCIAud != "sts.amazonaws.com" {
+		t.Fatalf("ci mint cfg=%+v", cfg)
+	}
 }
 
 func quietOIDCEnv(t *testing.T) {
@@ -60,6 +80,12 @@ func quietOIDCEnv(t *testing.T) {
 		"NOCTAXRIS_IOT_ENDPOINT_HOST",
 		"NOCTAXRIS_ALLOW_NONLOOPBACK_LISTEN",
 		"NOCTAXRIS_LAMBDA_ENDPOINT_URL",
+		"NOCTAXRIS_OIDC_ISSUER_ENABLE",
+		"NOCTAXRIS_OIDC_ISSUER_URL",
+		"NOCTAXRIS_OIDC_CLIENT_ID",
+		"NOCTAXRIS_OIDC_CI_MINT",
+		"NOCTAXRIS_OIDC_CI_SUB",
+		"NOCTAXRIS_OIDC_CI_AUD",
 	} {
 		t.Setenv(key, "")
 	}

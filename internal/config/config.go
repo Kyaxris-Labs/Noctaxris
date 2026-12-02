@@ -62,6 +62,12 @@ type Config struct {
 	// When OIDCIssuerEnable is set, this URL is the in-process issuer and is required.
 	OIDCIssuerURL string
 	OIDCClientID  string
+	// OIDCCIMint allows an unsigned POST to the issuer token path
+	// (NOCTAXRIS_OIDC_CI_MINT=1 or true). Default false. The signed root mint is unchanged.
+	// The unsigned call can only issue OIDCCISub and OIDCCIAud.
+	OIDCCIMint bool
+	OIDCCISub  string
+	OIDCCIAud  string
 	// HTTPAPIAllowSetCookie permits Set-Cookie on HTTP API Lambda proxy responses
 	// (NOCTAXRIS_HTTP_API_ALLOW_SET_COOKIE=1). Default strips Set-Cookie.
 	HTTPAPIAllowSetCookie bool
@@ -147,6 +153,9 @@ func LoadFromEnv() (Config, error) {
 		OIDCIssuerEnable:    envTruthy("NOCTAXRIS_OIDC_ISSUER_ENABLE"),
 		OIDCIssuerURL:       getenv("NOCTAXRIS_OIDC_ISSUER_URL", ""),
 		OIDCClientID:        getenv("NOCTAXRIS_OIDC_CLIENT_ID", ""),
+		OIDCCIMint:          envTruthy("NOCTAXRIS_OIDC_CI_MINT"),
+		OIDCCISub:           getenv("NOCTAXRIS_OIDC_CI_SUB", ""),
+		OIDCCIAud:           getenv("NOCTAXRIS_OIDC_CI_AUD", ""),
 		HTTPAPIAllowSetCookie: strings.EqualFold(os.Getenv("NOCTAXRIS_HTTP_API_ALLOW_SET_COOKIE"), "1") ||
 			strings.EqualFold(os.Getenv("NOCTAXRIS_HTTP_API_ALLOW_SET_COOKIE"), "true"),
 		FunctionURLCORSOrigins: splitCSVEnv("NOCTAXRIS_FUNCTION_URL_CORS_ORIGINS"),
@@ -213,10 +222,18 @@ func LoadFromEnv() (Config, error) {
 		if err != nil {
 			return Config{}, fmt.Errorf("NOCTAXRIS_OIDC_ISSUER_URL: %w", err)
 		}
-		if !cfg.OIDCIssuerEnable || strings.TrimSpace(cfg.OIDCClientID) != "" {
-			if err := validate.OIDCClientID(cfg.OIDCClientID); err != nil {
-				return Config{}, fmt.Errorf("NOCTAXRIS_OIDC_CLIENT_ID: %w", err)
-			}
+	}
+	if cfg.OIDCCIMint {
+		if !cfg.OIDCIssuerEnable {
+			return Config{}, fmt.Errorf("NOCTAXRIS_OIDC_CI_MINT requires NOCTAXRIS_OIDC_ISSUER_ENABLE")
+		}
+		if !validOIDCConfiguredClaim(cfg.OIDCCISub) || !validOIDCConfiguredClaim(cfg.OIDCCIAud) {
+			return Config{}, fmt.Errorf("NOCTAXRIS_OIDC_CI_MINT requires NOCTAXRIS_OIDC_CI_SUB and NOCTAXRIS_OIDC_CI_AUD (1 to 128 characters from A-Za-z0-9_.:@/-)")
+		}
+	}
+	if !cfg.OIDCIssuerEnable || strings.TrimSpace(cfg.OIDCClientID) != "" {
+		if err := validate.OIDCClientID(cfg.OIDCClientID); err != nil {
+			return Config{}, fmt.Errorf("NOCTAXRIS_OIDC_CLIENT_ID: %w", err)
 		}
 	}
 	if cfg.SAMLIdPName != "" && cfg.SAMLIdPName != "default" {
@@ -255,6 +272,21 @@ func validateOptInIssuerURL(raw string) error {
 		return fmt.Errorf("path must not contain ..")
 	}
 	return nil
+}
+
+func validOIDCConfiguredClaim(v string) bool {
+	if len(v) < 1 || len(v) > 128 {
+		return false
+	}
+	for _, r := range v {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+		case r == '_' || r == '.' || r == ':' || r == '@' || r == '/' || r == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func getenv(key, fallback string) string {

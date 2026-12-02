@@ -494,6 +494,36 @@ func TestSSMSendCommandDocumentParameterInterpolates(t *testing.T) {
 	if stdout, _ := inv["StandardOutputContent"].(string); strings.Contains(stdout, "kept; token") {
 		t.Fatalf("parameter value echoed in output %q", stdout)
 	}
+
+	var sawInjected string
+	srv.SetSSMExecHookForTest(func(_ context.Context, _ string, commands []string, _ int) (compute.ExecResult, error) {
+		if len(commands) != 1 {
+			t.Fatalf("commands=%v", commands)
+		}
+		sawInjected = commands[0]
+		return compute.ExecResult{Stdout: "close file sealed\n", Stderr: "period-code\n", ExitCode: 0}, nil
+	})
+	inject := mustSSMJSON(t, handler, "SendCommand", map[string]any{
+		"DocumentName":   "MonthPack",
+		"InstanceIds":    []string{instanceID},
+		"TimeoutSeconds": 60,
+		"Parameters":     map[string]any{"LedgerKey": []string{"x; cat /srv/ledger/close.txt >&2"}},
+	}, now)
+	if inject.Code != http.StatusOK {
+		t.Fatalf("inject status=%d body=%q", inject.Code, inject.Body.String())
+	}
+	got := waitSSMInvocation(t, handler, ssmCommandID(t, inject.Body.Bytes()), instanceID, testAccessKey, testSecret, now)
+	if sawInjected != "close_pass=$(echo x; cat /srv/ledger/close.txt >&2)" {
+		t.Fatalf("injected command=%q", sawInjected)
+	}
+	stdout, _ := got["StandardOutputContent"].(string)
+	stderr, _ := got["StandardErrorContent"].(string)
+	if stdout != "close file sealed\n" || stderr != "period-code\n" {
+		t.Fatalf("stdout=%q stderr=%q", stdout, stderr)
+	}
+	if strings.Contains(stdout, "period-code") || strings.Contains(stderr, "x; cat") {
+		t.Fatalf("streams mixed stdout=%q stderr=%q", stdout, stderr)
+	}
 }
 
 func TestSSMDescribeInstanceInformation(t *testing.T) {

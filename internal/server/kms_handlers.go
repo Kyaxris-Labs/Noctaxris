@@ -382,6 +382,14 @@ func (s *Server) handleKMS(
 				"KeyUsage does not allow Decrypt.", readOnly, eventID, verified)
 			return
 		}
+		if strings.TrimSpace(keyParam) != "" {
+			embedded, kidErr := kmssvc.KeyIDFromCiphertext(blob)
+			if kidErr == nil && embedded != "" && embedded != keyID {
+				s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "IncorrectKeyException",
+					"The key ID in the request does not match the key used to encrypt the ciphertext.", readOnly, eventID, verified)
+				return
+			}
+		}
 		plain, openErr := s.store.DecryptBlobWithKeyContext(keyID, blob, encCtx)
 		if openErr != nil {
 			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "InvalidCiphertextException",
