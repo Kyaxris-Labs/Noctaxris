@@ -35,11 +35,14 @@ type EC2RunOpts struct {
 	LabRegistryPull  bool
 	RegistryUsername string
 	RegistryPassword string
-	// InstanceID / AMIID / LocalIPv4Hint feed IMDS lite registration after start.
+	// InstanceID / AMIID feed IMDS registration after start.
 	InstanceID string
 	AMIID      string
-	// IamInstanceProfile is the lab role name exposed under iam/security-credentials/ when set.
+	// IamInstanceProfile is the role name exposed under iam/security-credentials/ when set.
 	IamInstanceProfile string
+	// RoleSession is optional role-session material written into the IMDS
+	// metadata file. The sidecar returns those values and does not mint keys.
+	RoleSession EC2IMDSRoleSession
 	// UserData is raw or base64 UserData; executed once via sh after start (best-effort).
 	UserData string
 }
@@ -174,10 +177,15 @@ func (c *Client) StartEC2Instance(ctx context.Context, opts EC2RunOpts) (EC2Star
 
 	if imdsErr == nil && result.PrivateIP != "" {
 		meta := EC2IMDSMeta{
-			InstanceID: strings.TrimSpace(opts.InstanceID),
-			LocalIPv4:  result.PrivateIP,
-			AMIID:      strings.TrimSpace(opts.AMIID),
-			IAMRole:    strings.TrimSpace(opts.IamInstanceProfile),
+			InstanceID:      strings.TrimSpace(opts.InstanceID),
+			LocalIPv4:       result.PrivateIP,
+			AMIID:           strings.TrimSpace(opts.AMIID),
+			IAMRole:         strings.TrimSpace(opts.IamInstanceProfile),
+			AccessKeyID:     strings.TrimSpace(opts.RoleSession.AccessKeyID),
+			SecretAccessKey: strings.TrimSpace(opts.RoleSession.SecretAccessKey),
+			Token:           strings.TrimSpace(opts.RoleSession.Token),
+			Expiration:      strings.TrimSpace(opts.RoleSession.Expiration),
+			LastUpdated:     strings.TrimSpace(opts.RoleSession.LastUpdated),
 		}
 		if meta.InstanceID == "" {
 			meta.InstanceID = cid

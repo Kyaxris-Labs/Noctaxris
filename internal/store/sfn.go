@@ -26,8 +26,20 @@ const (
 	DefaultSFNRegion = "us-east-1"
 )
 
-// SFNTaskInvoker invokes a Task resource (Lambda ARN) with JSON input and returns JSON output.
-type SFNTaskInvoker func(resourceARN, inputJSON string) (outputJSON string, err error)
+// SFNTaskContext is one Task invocation. RoleARN is the state machine role, or
+// the Task Credentials.RoleArn when that field is set and the role resolved.
+type SFNTaskContext struct {
+	ResourceARN string
+	InputJSON   string
+	// RoleARN is the role used for this task's delivery authz. It is not cached.
+	RoleARN string
+	// ParametersJSON is the resolved Task Parameters object when the state set
+	// Parameters. Empty means InputJSON is the state input.
+	ParametersJSON string
+}
+
+// SFNTaskInvoker invokes a Task resource with the resolved task context.
+type SFNTaskInvoker func(ctx SFNTaskContext) (outputJSON string, err error)
 
 const sfnSchema = `
 CREATE TABLE IF NOT EXISTS sfn_state_machines (
@@ -75,16 +87,16 @@ type SFNStateMachine struct {
 
 // SFNExecution is an execution row.
 type SFNExecution struct {
-	Name             string
-	ExecutionARN     string
-	StateMachineARN  string
-	Status           string
-	Input            string
-	Output           string
-	Error            string
-	Cause            string
-	StartDate        int64
-	StopDate         int64
+	Name            string
+	ExecutionARN    string
+	StateMachineARN string
+	Status          string
+	Input           string
+	Output          string
+	Error           string
+	Cause           string
+	StartDate       int64
+	StopDate        int64
 }
 
 // SFNHistoryEvent is one GetExecutionHistory event.
@@ -260,8 +272,14 @@ func (s *Store) StartSFNExecution(accountID, region, stateMachineARN, name, inpu
 	}
 	_ = s.appendSFNHistory(execARN, "ExecutionStarted", map[string]any{"input": input, "roleArn": sm.RoleARN})
 
-	wrapped := s.wrapSFNTaskInvoker(accountID, sm.RoleARN, sm.StateMachineARN, invoke)
-	output, status, errCode, cause, hist, wait := runSFNDefinition(sm.Definition, input, wrapped)
+	env := sfnRunEnv{
+		accountID:       accountID,
+		machineRole:     sm.RoleARN,
+		stateMachineARN: sm.StateMachineARN,
+		invoke:          s.wrapSFNTaskInvoker(accountID, sm.StateMachineARN, invoke),
+		store:           s,
+	}
+	output, status, errCode, cause, hist, wait := runSFNDefinition(sm.Definition, input, env)
 	for _, h := range hist {
 		_ = s.appendSFNHistory(execARN, h.Type, h.DetailsMap)
 	}
@@ -366,8 +384,8 @@ type sfnHist struct {
 }
 
 type sfnDef struct {
-	Comment string                    `json:"Comment"`
-	StartAt string                    `json:"StartAt"`
+	Comment string                     `json:"Comment"`
+	StartAt string                     `json:"StartAt"`
 	States  map[string]json.RawMessage `json:"States"`
 }
 
@@ -376,6 +394,7 @@ type sfnState struct {
 	Next        string            `json:"Next"`
 	End         bool              `json:"End"`
 	Resource    string            `json:"Resource"`
+	Credentials *sfnCredentials   `json:"Credentials"`
 	Parameters  json.RawMessage   `json:"Parameters"`
 	Result      json.RawMessage   `json:"Result"`
 	ResultPath  string            `json:"ResultPath"`
@@ -393,16 +412,20 @@ type sfnState struct {
 }
 
 type sfnChoice struct {
-	Variable            string   `json:"Variable"`
-	StringEquals        *string  `json:"StringEquals"`
-	StringGreaterThan   *string  `json:"StringGreaterThan"`
-	StringLessThan      *string  `json:"StringLessThan"`
-	NumericEquals       *float64 `json:"NumericEquals"`
-	NumericGreaterThan  *float64 `json:"NumericGreaterThan"`
-	NumericLessThan     *float64 `json:"NumericLessThan"`
-	BooleanEquals       *bool    `json:"BooleanEquals"`
-	IsPresent           *bool    `json:"IsPresent"`
-	Next                string   `json:"Next"`
+	Variable           string   `json:"Variable"`
+	StringEquals       *string  `json:"StringEquals"`
+	StringGreaterThan  *string  `json:"StringGreaterThan"`
+	StringLessThan     *string  `json:"StringLessThan"`
+	NumericEquals      *float64 `json:"NumericEquals"`
+	NumericGreaterThan *float64 `json:"NumericGreaterThan"`
+	NumericLessThan    *float64 `json:"NumericLessThan"`
+	BooleanEquals      *bool    `json:"BooleanEquals"`
+	IsPresent          *bool    `json:"IsPresent"`
+	Next               string   `json:"Next"`
+}
+
+type sfnCredentials struct {
+	RoleArn string `json:"RoleArn"`
 }
 
 type sfnBranch struct {
@@ -510,42 +533,121 @@ func mustChoiceRaws(stateRaw json.RawMessage) []json.RawMessage {
 }
 
 func validateSFNChoiceRule(stateName string, index int, raw json.RawMessage) error {
+	return validateSFNChoiceRuleAt(stateName, fmt.Sprintf("rule %d", index), raw, true)
+}
+
+func validateSFNChoiceRuleAt(stateName, where string, raw json.RawMessage, top bool) error {
 	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &keys); err != nil {
-		return fmt.Errorf("%w: Choice %s rule %d invalid", ErrSFNInvalidDefinition, stateName, index)
+	if err := json.Unmarshal(raw, &keys); err != nil || len(keys) == 0 {
+		return fmt.Errorf("%w: Choice %s %s invalid", ErrSFNInvalidDefinition, stateName, where)
 	}
-	allowed := map[string]bool{
-		"Variable": true, "Next": true,
-		"StringEquals": true, "StringGreaterThan": true, "StringLessThan": true,
-		"NumericEquals": true, "NumericGreaterThan": true, "NumericLessThan": true,
-		"BooleanEquals": true, "IsPresent": true,
-	}
-	var opCount int
-	for k := range keys {
-		if !allowed[k] {
-			return fmt.Errorf("%w: Choice %s rule %d unknown operator %q", ErrSFNInvalidDefinition, stateName, index, k)
+	if top {
+		nextRaw, ok := keys["Next"]
+		if !ok {
+			return fmt.Errorf("%w: Choice %s %s missing Next", ErrSFNInvalidDefinition, stateName, where)
 		}
+		next, ok := sfnJSONString(nextRaw)
+		if !ok || strings.TrimSpace(next) == "" {
+			return fmt.Errorf("%w: Choice %s %s missing Next", ErrSFNInvalidDefinition, stateName, where)
+		}
+	} else if _, ok := keys["Next"]; ok {
+		return fmt.Errorf("%w: Choice %s %s nested rule must not contain Next", ErrSFNInvalidDefinition, stateName, where)
+	}
+
+	var compositeKind string
+	var compositeRaw json.RawMessage
+	var composites, comparisons int
+	for k, v := range keys {
 		switch k {
-		case "StringEquals", "StringGreaterThan", "StringLessThan",
-			"NumericEquals", "NumericGreaterThan", "NumericLessThan",
-			"BooleanEquals", "IsPresent":
-			opCount++
+		case "Next":
+			continue
+		case "Variable":
+			continue
+		case "And", "Or", "Not":
+			composites++
+			compositeKind = k
+			compositeRaw = v
+		default:
+			if !sfnChoiceComparisonOps[k] {
+				return fmt.Errorf("%w: Choice %s %s unknown operator %q", ErrSFNInvalidDefinition, stateName, where, k)
+			}
+			if !sfnChoiceOpValueOK(k, v) {
+				return fmt.Errorf("%w: Choice %s %s operator %s has the wrong value type", ErrSFNInvalidDefinition, stateName, where, k)
+			}
+			comparisons++
 		}
+	}
+	if composites+comparisons != 1 {
+		return fmt.Errorf("%w: Choice %s %s requires exactly one comparison operator", ErrSFNInvalidDefinition, stateName, where)
+	}
+	if composites == 1 {
+		if _, ok := keys["Variable"]; ok {
+			return fmt.Errorf("%w: Choice %s %s composite rule must not set Variable", ErrSFNInvalidDefinition, stateName, where)
+		}
+		return validateSFNChoiceComposite(stateName, where, compositeKind, compositeRaw)
 	}
 	var c sfnChoice
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return fmt.Errorf("%w: Choice %s rule %d invalid", ErrSFNInvalidDefinition, stateName, index)
+		return fmt.Errorf("%w: Choice %s %s invalid", ErrSFNInvalidDefinition, stateName, where)
 	}
-	if c.Next == "" {
-		return fmt.Errorf("%w: Choice %s rule %d missing Next", ErrSFNInvalidDefinition, stateName, index)
-	}
-	if _, ok := sfnTopLevelField(c.Variable); !ok {
-		return fmt.Errorf("%w: Choice %s rule %d Variable must be $.field", ErrSFNInvalidDefinition, stateName, index)
-	}
-	if opCount != 1 {
-		return fmt.Errorf("%w: Choice %s rule %d requires exactly one comparison operator", ErrSFNInvalidDefinition, stateName, index)
+	if _, ok := sfnReferencePath(c.Variable); !ok {
+		return fmt.Errorf("%w: Choice %s %s Variable must be $.field or a nested $.a.b path", ErrSFNInvalidDefinition, stateName, where)
 	}
 	return nil
+}
+
+func validateSFNChoiceComposite(stateName, where, kind string, raw json.RawMessage) error {
+	switch kind {
+	case "And", "Or":
+		var rules []json.RawMessage
+		if err := json.Unmarshal(raw, &rules); err != nil || len(rules) == 0 {
+			return fmt.Errorf("%w: Choice %s %s %s must be a non-empty array of rules", ErrSFNInvalidDefinition, stateName, where, kind)
+		}
+		for i, rule := range rules {
+			if err := validateSFNChoiceRuleAt(stateName, fmt.Sprintf("%s %s[%d]", where, kind, i), rule, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "Not":
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil || len(obj) == 0 {
+			return fmt.Errorf("%w: Choice %s %s Not must be one choice rule", ErrSFNInvalidDefinition, stateName, where)
+		}
+		return validateSFNChoiceRuleAt(stateName, where+" Not", raw, false)
+	default:
+		return fmt.Errorf("%w: Choice %s %s unknown operator %q", ErrSFNInvalidDefinition, stateName, where, kind)
+	}
+}
+
+var sfnChoiceComparisonOps = map[string]bool{
+	"StringEquals": true, "StringGreaterThan": true, "StringLessThan": true,
+	"NumericEquals": true, "NumericGreaterThan": true, "NumericLessThan": true,
+	"BooleanEquals": true, "IsPresent": true,
+}
+
+func sfnChoiceOpValueOK(op string, raw json.RawMessage) bool {
+	switch op {
+	case "StringEquals", "StringGreaterThan", "StringLessThan":
+		var s string
+		return json.Unmarshal(raw, &s) == nil
+	case "NumericEquals", "NumericGreaterThan", "NumericLessThan":
+		var n float64
+		return json.Unmarshal(raw, &n) == nil
+	case "BooleanEquals", "IsPresent":
+		var b bool
+		return json.Unmarshal(raw, &b) == nil
+	default:
+		return false
+	}
+}
+
+func sfnJSONString(raw json.RawMessage) (string, bool) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
 }
 
 func sfnTopLevelField(path string) (string, bool) {
@@ -558,6 +660,41 @@ func sfnTopLevelField(path string) (string, bool) {
 		return "", false
 	}
 	return field, true
+}
+
+// sfnReferencePath accepts $.field and nested $.a.b paths. Brackets and wildcards are rejected.
+func sfnReferencePath(path string) ([]string, bool) {
+	path = strings.TrimSpace(path)
+	if !strings.HasPrefix(path, "$.") {
+		return nil, false
+	}
+	rest := path[2:]
+	if rest == "" || strings.ContainsAny(rest, "[]* ") {
+		return nil, false
+	}
+	parts := strings.Split(rest, ".")
+	for _, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+	}
+	return parts, true
+}
+
+func sfnLookupPath(root any, parts []string) (any, bool) {
+	cur := root
+	for _, part := range parts {
+		obj, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		next, present := obj[part]
+		if !present {
+			return nil, false
+		}
+		cur = next
+	}
+	return cur, true
 }
 
 func sfnDefinitionHasTask(definition string) bool {
@@ -600,21 +737,45 @@ func sfnStatesHaveTask(states map[string]json.RawMessage) bool {
 	return false
 }
 
-func runSFNDefinition(definition, input string, invoke SFNTaskInvoker) (output, status, errCode, cause string, hist []sfnHist, wait *sfnTaskWait) {
+// sfnRunEnv carries the state machine role and the per-task invoker.
+// Task Credentials.RoleArn is resolved on each task and passed on SFNTaskContext.
+type sfnRunEnv struct {
+	accountID       string
+	machineRole     string
+	stateMachineARN string
+	invoke          SFNTaskInvoker
+	store           *Store
+}
+
+func (e sfnRunEnv) taskRole(st sfnState) (string, error) {
+	if st.Credentials == nil {
+		return e.machineRole, nil
+	}
+	cred := strings.TrimSpace(st.Credentials.RoleArn)
+	if cred == "" {
+		return e.machineRole, nil
+	}
+	if e.store == nil {
+		return "", fmt.Errorf("task credentials role cannot be resolved")
+	}
+	return e.store.resolveSFNTaskCredentialRole(e.accountID, cred)
+}
+
+func runSFNDefinition(definition, input string, env sfnRunEnv) (output, status, errCode, cause string, hist []sfnHist, wait *sfnTaskWait) {
 	var def sfnDef
 	if err := json.Unmarshal([]byte(definition), &def); err != nil {
 		return "", "FAILED", "InvalidDefinition", err.Error(), nil, nil
 	}
-	return runSFNStates(def.States, def.StartAt, input, invoke)
+	return runSFNStates(def.States, def.StartAt, input, env)
 }
 
-func runSFNStates(states map[string]json.RawMessage, startAt, input string, invoke SFNTaskInvoker) (output, status, errCode, cause string, hist []sfnHist, wait *sfnTaskWait) {
+func runSFNStates(states map[string]json.RawMessage, startAt, input string, env sfnRunEnv) (output, status, errCode, cause string, hist []sfnHist, wait *sfnTaskWait) {
 	current := input
 	stateName := startAt
 	for i := 0; i < 100; i++ {
 		raw, ok := states[stateName]
 		if !ok {
-			return current, "FAILED", "States.Runtime", "Unknown state "+stateName, hist, nil
+			return current, "FAILED", "States.Runtime", "Unknown state " + stateName, hist, nil
 		}
 		var st sfnState
 		_ = json.Unmarshal(raw, &st)
@@ -662,13 +823,20 @@ func runSFNStates(states map[string]json.RawMessage, startAt, input string, invo
 				hist = append(hist, sfnHist{Type: "ExecutionFailed", DetailsMap: map[string]any{"error": "States.Runtime", "cause": err.Error()}})
 				return "", "FAILED", "States.Runtime", err.Error(), hist, nil
 			}
+			taskRole, roleErr := env.taskRole(st)
+			if roleErr != nil {
+				cause = roleErr.Error()
+				hist = append(hist, sfnHist{Type: "TaskFailed", DetailsMap: map[string]any{"error": "States.TaskFailed", "cause": cause}})
+				hist = append(hist, sfnHist{Type: "ExecutionFailed", DetailsMap: map[string]any{"error": "States.TaskFailed", "cause": cause}})
+				return "", "FAILED", "States.TaskFailed", cause, hist, nil
+			}
 			if sfnIsWaitForTaskToken(st) {
 				token := sfnNewTaskToken()
 				paramsJSON := sfnResolveParameters(st.Parameters, effective, token)
 				hist = append(hist, sfnHist{Type: "TaskScheduled", DetailsMap: map[string]any{
-					"resource": st.Resource, "parameters": paramsJSON, "taskToken": token,
+					"resource": st.Resource, "parameters": paramsJSON, "taskToken": token, "roleArn": taskRole,
 				}})
-				hist = append(hist, sfnHist{Type: "TaskStarted", DetailsMap: map[string]any{"taskToken": token}})
+				hist = append(hist, sfnHist{Type: "TaskStarted", DetailsMap: map[string]any{"taskToken": token, "roleArn": taskRole}})
 				return current, "RUNNING", "", "", hist, &sfnTaskWait{
 					TaskToken:  token,
 					StateName:  stateName,
@@ -680,14 +848,25 @@ func runSFNStates(states map[string]json.RawMessage, startAt, input string, invo
 					Parameters: paramsJSON,
 				}
 			}
-			if invoke == nil {
+			if env.invoke == nil {
 				hist = append(hist, sfnHist{Type: "TaskFailed", DetailsMap: map[string]any{"error": "States.TaskFailed", "cause": "Task invoker unavailable"}})
 				hist = append(hist, sfnHist{Type: "ExecutionFailed", DetailsMap: map[string]any{"error": "States.TaskFailed", "cause": "Task invoker unavailable"}})
 				return "", "FAILED", "States.TaskFailed", "Task invoker unavailable", hist, nil
 			}
-			hist = append(hist, sfnHist{Type: "TaskScheduled", DetailsMap: map[string]any{"resource": st.Resource, "parameters": effective}})
-			hist = append(hist, sfnHist{Type: "TaskStarted", DetailsMap: map[string]any{}})
-			out, err := invoke(st.Resource, effective)
+			paramsJSON := ""
+			if len(st.Parameters) > 0 {
+				paramsJSON = sfnResolveParameters(st.Parameters, effective, "")
+			}
+			hist = append(hist, sfnHist{Type: "TaskScheduled", DetailsMap: map[string]any{
+				"resource": st.Resource, "parameters": effective, "roleArn": taskRole,
+			}})
+			hist = append(hist, sfnHist{Type: "TaskStarted", DetailsMap: map[string]any{"roleArn": taskRole}})
+			out, err := env.invoke(SFNTaskContext{
+				ResourceARN:    st.Resource,
+				InputJSON:      effective,
+				RoleARN:        taskRole,
+				ParametersJSON: paramsJSON,
+			})
 			if err != nil {
 				cause = err.Error()
 				hist = append(hist, sfnHist{Type: "TaskFailed", DetailsMap: map[string]any{"error": "States.TaskFailed", "cause": cause}})
@@ -711,7 +890,7 @@ func runSFNStates(states map[string]json.RawMessage, startAt, input string, invo
 			}
 			stateName = st.Next
 		case "Choice":
-			next, ok := sfnEvalChoice(st, current)
+			next, ok := sfnEvalChoice(st, raw, current)
 			if !ok {
 				hist = append(hist, sfnHist{Type: "ExecutionFailed", DetailsMap: map[string]any{"error": "States.NoChoiceMatched", "cause": "no Choice matched and no Default"}})
 				return "", "FAILED", "States.NoChoiceMatched", "no Choice matched and no Default", hist, nil
@@ -743,7 +922,7 @@ func runSFNStates(states map[string]json.RawMessage, startAt, input string, invo
 					return "", "FAILED", "States.Runtime", cause, hist, nil
 				}
 				brDef, _ := json.Marshal(sfnDef{StartAt: br.StartAt, States: br.States})
-				bout, bstatus, berr, bcause, bhist, bwait := runSFNDefinition(string(brDef), current, invoke)
+				bout, bstatus, berr, bcause, bhist, bwait := runSFNDefinition(string(brDef), current, env)
 				for _, h := range bhist {
 					if h.Type == "ExecutionSucceeded" || h.Type == "ExecutionFailed" {
 						continue
@@ -786,7 +965,7 @@ func runSFNStates(states map[string]json.RawMessage, startAt, input string, invo
 			}
 			stateName = st.Next
 		case "Map":
-			out, mapErr := sfnRunMap(st, current, invoke, &hist)
+			out, mapErr := sfnRunMap(st, current, env, &hist)
 			if mapErr != nil {
 				hist = append(hist, sfnHist{Type: "ExecutionFailed", DetailsMap: map[string]any{"error": "States.Runtime", "cause": mapErr.Error()}})
 				return "", "FAILED", "States.Runtime", mapErr.Error(), hist, nil
@@ -805,51 +984,99 @@ func runSFNStates(states map[string]json.RawMessage, startAt, input string, invo
 	return current, "FAILED", "States.Runtime", "too many transitions", hist, nil
 }
 
-func sfnEvalChoice(st sfnState, inputJSON string) (next string, ok bool) {
-	var obj map[string]any
-	_ = json.Unmarshal([]byte(inputJSON), &obj)
-	for _, c := range st.Choices {
-		field, pathOK := sfnTopLevelField(c.Variable)
-		if !pathOK {
+func sfnEvalChoice(st sfnState, stateRaw json.RawMessage, inputJSON string) (next string, ok bool) {
+	var root any
+	_ = json.Unmarshal([]byte(inputJSON), &root)
+	for _, raw := range mustChoiceRaws(stateRaw) {
+		if !sfnChoiceRuleMatches(raw, root) {
 			continue
 		}
-		val, present := obj[field]
-		matched := false
-		switch {
-		case c.IsPresent != nil:
-			matched = present == *c.IsPresent
-		case !present:
+		var c sfnChoice
+		if err := json.Unmarshal(raw, &c); err != nil || c.Next == "" {
 			continue
-		case c.StringEquals != nil:
-			s, isStr := val.(string)
-			matched = isStr && s == *c.StringEquals
-		case c.StringGreaterThan != nil:
-			s, isStr := val.(string)
-			matched = isStr && s > *c.StringGreaterThan
-		case c.StringLessThan != nil:
-			s, isStr := val.(string)
-			matched = isStr && s < *c.StringLessThan
-		case c.NumericEquals != nil:
-			n, isNum := sfnAsFloat(val)
-			matched = isNum && n == *c.NumericEquals
-		case c.NumericGreaterThan != nil:
-			n, isNum := sfnAsFloat(val)
-			matched = isNum && n > *c.NumericGreaterThan
-		case c.NumericLessThan != nil:
-			n, isNum := sfnAsFloat(val)
-			matched = isNum && n < *c.NumericLessThan
-		case c.BooleanEquals != nil:
-			b, isBool := val.(bool)
-			matched = isBool && b == *c.BooleanEquals
 		}
-		if matched {
-			return c.Next, true
-		}
+		return c.Next, true
 	}
 	if st.Default != "" {
 		return st.Default, true
 	}
 	return "", false
+}
+
+func sfnChoiceRuleMatches(raw json.RawMessage, root any) bool {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return false
+	}
+	if andRaw, ok := keys["And"]; ok {
+		var rules []json.RawMessage
+		if json.Unmarshal(andRaw, &rules) != nil || len(rules) == 0 {
+			return false
+		}
+		for _, rule := range rules {
+			if !sfnChoiceRuleMatches(rule, root) {
+				return false
+			}
+		}
+		return true
+	}
+	if orRaw, ok := keys["Or"]; ok {
+		var rules []json.RawMessage
+		if json.Unmarshal(orRaw, &rules) != nil || len(rules) == 0 {
+			return false
+		}
+		for _, rule := range rules {
+			if sfnChoiceRuleMatches(rule, root) {
+				return true
+			}
+		}
+		return false
+	}
+	if notRaw, ok := keys["Not"]; ok {
+		return !sfnChoiceRuleMatches(notRaw, root)
+	}
+	return sfnChoiceComparisonMatches(raw, root)
+}
+
+func sfnChoiceComparisonMatches(raw json.RawMessage, root any) bool {
+	var c sfnChoice
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return false
+	}
+	parts, pathOK := sfnReferencePath(c.Variable)
+	if !pathOK {
+		return false
+	}
+	val, present := sfnLookupPath(root, parts)
+	switch {
+	case c.IsPresent != nil:
+		return present == *c.IsPresent
+	case !present:
+		return false
+	case c.StringEquals != nil:
+		s, isStr := val.(string)
+		return isStr && s == *c.StringEquals
+	case c.StringGreaterThan != nil:
+		s, isStr := val.(string)
+		return isStr && s > *c.StringGreaterThan
+	case c.StringLessThan != nil:
+		s, isStr := val.(string)
+		return isStr && s < *c.StringLessThan
+	case c.NumericEquals != nil:
+		n, isNum := sfnAsFloat(val)
+		return isNum && n == *c.NumericEquals
+	case c.NumericGreaterThan != nil:
+		n, isNum := sfnAsFloat(val)
+		return isNum && n > *c.NumericGreaterThan
+	case c.NumericLessThan != nil:
+		n, isNum := sfnAsFloat(val)
+		return isNum && n < *c.NumericLessThan
+	case c.BooleanEquals != nil:
+		b, isBool := val.(bool)
+		return isBool && b == *c.BooleanEquals
+	default:
+		return false
+	}
 }
 
 // sfnApplyInputPath returns the effective state input. Empty path keeps raw input.
@@ -904,7 +1131,7 @@ func sfnApplyResultPath(inputJSON, resultJSON, resultPath string) (string, error
 	return string(b), nil
 }
 
-func sfnRunMap(st sfnState, inputJSON string, invoke SFNTaskInvoker, hist *[]sfnHist) (string, error) {
+func sfnRunMap(st sfnState, inputJSON string, env sfnRunEnv, hist *[]sfnHist) (string, error) {
 	var it sfnBranch
 	if err := json.Unmarshal(st.Iterator, &it); err != nil {
 		return "", fmt.Errorf("Map Iterator invalid: %w", err)
@@ -925,7 +1152,7 @@ func sfnRunMap(st sfnState, inputJSON string, invoke SFNTaskInvoker, hist *[]sfn
 	for i, item := range items {
 		itemInput := string(item)
 		itDef, _ := json.Marshal(sfnDef{StartAt: it.StartAt, States: it.States})
-		bout, bstatus, berr, bcause, bhist, bwait := runSFNDefinition(string(itDef), itemInput, invoke)
+		bout, bstatus, berr, bcause, bhist, bwait := runSFNDefinition(string(itDef), itemInput, env)
 		for _, h := range bhist {
 			if h.Type == "ExecutionSucceeded" || h.Type == "ExecutionFailed" {
 				continue
@@ -1012,21 +1239,23 @@ func ParseLambdaARNFromSFNResource(resource string) (accountID, functionName str
 	return "", resource, resource != ""
 }
 
-func (s *Store) wrapSFNTaskInvoker(accountID, roleARN, stateMachineARN string, invoke SFNTaskInvoker) SFNTaskInvoker {
-	return func(resourceARN, inputJSON string) (string, error) {
-		if out, handled, err := s.sfnInvokeBuiltInTask(accountID, roleARN, stateMachineARN, resourceARN, inputJSON); handled {
+func (s *Store) wrapSFNTaskInvoker(accountID, stateMachineARN string, invoke SFNTaskInvoker) SFNTaskInvoker {
+	return func(ctx SFNTaskContext) (string, error) {
+		// RoleARN is the resolved task role for this call. Delivery authz is evaluated
+		// here and is not cached.
+		if out, handled, err := s.sfnInvokeBuiltInTask(accountID, stateMachineARN, ctx); handled {
 			return out, err
 		}
-		if fnARN, ok := sfnLambdaTaskARN(accountID, resourceARN); ok {
-			if !s.sfnTaskDeliveryAuthorized(accountID, roleARN, stateMachineARN, actionLambdaInvokeFunction, fnARN) {
+		if fnARN, ok := sfnLambdaTaskARN(accountID, ctx.ResourceARN); ok {
+			if !s.sfnTaskDeliveryAuthorized(accountID, ctx.RoleARN, stateMachineARN, actionLambdaInvokeFunction, fnARN) {
 				return "", fmt.Errorf("not authorized to invoke %s via state machine role", fnARN)
 			}
 		}
 		if invoke != nil {
-			return invoke(resourceARN, inputJSON)
+			return invoke(ctx)
 		}
 		if fallback := s.getSFNTaskInvoker(); fallback != nil {
-			return fallback(resourceARN, inputJSON)
+			return fallback(ctx)
 		}
 		return "", fmt.Errorf("Task invoker unavailable")
 	}
@@ -1084,39 +1313,52 @@ func (s *Store) sfnBusPutEventsDualEval(accountID, roleARN, stateMachineARN, bus
 
 // sfnInvokeBuiltInTask handles lab Task resources that do not need nested Lambda compute:
 // SQS SendMessage, SNS Publish, and EventBridge PutEvents (bus ARN or name).
-func (s *Store) sfnInvokeBuiltInTask(accountID, roleARN, stateMachineARN, resourceARN, inputJSON string) (output string, handled bool, err error) {
-	resourceARN = strings.TrimSpace(resourceARN)
+func (s *Store) sfnInvokeBuiltInTask(accountID, stateMachineARN string, ctx SFNTaskContext) (output string, handled bool, err error) {
+	resourceARN := strings.TrimSpace(ctx.ResourceARN)
 	switch {
 	case strings.HasPrefix(resourceARN, "arn:aws:sqs:"):
-		if !s.sfnTaskDeliveryAuthorized(accountID, roleARN, stateMachineARN, actionSQSSendMessage, resourceARN) {
+		if !s.sfnTaskDeliveryAuthorized(accountID, ctx.RoleARN, stateMachineARN, actionSQSSendMessage, resourceARN) {
 			return "", true, fmt.Errorf("not authorized to SendMessage via state machine role")
 		}
 		queueAccount, qName, qerr := s.resolveSQSEndpoint(accountID, resourceARN)
 		if qerr != nil {
 			return "", true, qerr
 		}
-		if _, err := s.SendMessage(queueAccount, qName, []byte(inputJSON), false, nil, "", nil); err != nil {
+		if strings.TrimSpace(ctx.ParametersJSON) != "" {
+			bodies, mode, perr := sfnSQSParameterBodies(ctx.ParametersJSON)
+			if perr != nil {
+				return "", true, perr
+			}
+			if mode {
+				sent, serr := s.sfnSendSQSBodies(queueAccount, qName, bodies)
+				if serr != nil {
+					return "", true, serr
+				}
+				return sent, true, nil
+			}
+		}
+		if _, err := s.SendMessage(queueAccount, qName, []byte(ctx.InputJSON), false, nil, "", nil); err != nil {
 			return "", true, err
 		}
 		return `{"ok":true}`, true, nil
 	case strings.HasPrefix(resourceARN, "arn:aws:sns:"):
-		if !s.sfnTaskDeliveryAuthorized(accountID, roleARN, stateMachineARN, actionSNSPublish, resourceARN) {
+		if !s.sfnTaskDeliveryAuthorized(accountID, ctx.RoleARN, stateMachineARN, actionSNSPublish, resourceARN) {
 			return "", true, fmt.Errorf("not authorized to Publish via state machine role")
 		}
 		topic, terr := s.GetTopicByARN(resourceARN)
 		if terr != nil {
 			return "", true, terr
 		}
-		if _, err := s.Publish(topic.AccountID, topic.TopicName, inputJSON, "", nil); err != nil {
+		if _, err := s.Publish(topic.AccountID, topic.TopicName, ctx.InputJSON, "", nil); err != nil {
 			return "", true, err
 		}
 		return `{"ok":true}`, true, nil
 	case strings.HasPrefix(resourceARN, "arn:aws:events:") && strings.Contains(resourceARN, ":event-bus/"):
-		if !s.sfnTaskDeliveryAuthorized(accountID, roleARN, stateMachineARN, actionEventsPutEvents, resourceARN) {
+		if !s.sfnTaskDeliveryAuthorized(accountID, ctx.RoleARN, stateMachineARN, actionEventsPutEvents, resourceARN) {
 			return "", true, fmt.Errorf("not authorized to PutEvents via state machine role")
 		}
 		busName := resourceARN[strings.LastIndex(resourceARN, "/")+1:]
-		detail := inputJSON
+		detail := ctx.InputJSON
 		if strings.TrimSpace(detail) == "" {
 			detail = "{}"
 		}
@@ -1124,7 +1366,7 @@ func (s *Store) sfnInvokeBuiltInTask(accountID, roleARN, stateMachineARN, resour
 		if owner := resourceOwnerAccountFromARN(resourceARN); owner != "" {
 			busAccount = owner
 		}
-		if !s.sfnBusPutEventsDualEval(accountID, roleARN, stateMachineARN, busAccount, busName) {
+		if !s.sfnBusPutEventsDualEval(accountID, ctx.RoleARN, stateMachineARN, busAccount, busName) {
 			return "", true, fmt.Errorf("not authorized to PutEvents on event bus policy")
 		}
 		result, perr := s.PutEvents(busAccount, []PutEventsEntry{{
@@ -1148,4 +1390,153 @@ func (s *Store) sfnInvokeBuiltInTask(accountID, roleARN, stateMachineARN, resour
 	default:
 		return "", false, nil
 	}
+}
+
+// SFNTaskCredentialRoleARNs lists static Task Credentials.RoleArn values, including
+// roles nested in Parallel branches and Map iterators.
+func SFNTaskCredentialRoleARNs(definition string) []string {
+	var def sfnDef
+	if err := json.Unmarshal([]byte(definition), &def); err != nil {
+		return nil
+	}
+	var out []string
+	collectSFNCredentialRoles(def.States, &out)
+	return out
+}
+
+func collectSFNCredentialRoles(states map[string]json.RawMessage, out *[]string) {
+	for _, raw := range states {
+		var st sfnState
+		if err := json.Unmarshal(raw, &st); err != nil {
+			continue
+		}
+		if st.Type == "Task" && st.Credentials != nil {
+			if role := strings.TrimSpace(st.Credentials.RoleArn); role != "" {
+				*out = append(*out, role)
+			}
+		}
+		switch st.Type {
+		case "Parallel":
+			for _, brRaw := range st.Branches {
+				var br sfnBranch
+				if err := json.Unmarshal(brRaw, &br); err != nil {
+					continue
+				}
+				collectSFNCredentialRoles(br.States, out)
+			}
+		case "Map":
+			var it sfnBranch
+			if err := json.Unmarshal(st.Iterator, &it); err != nil {
+				continue
+			}
+			collectSFNCredentialRoles(it.States, out)
+		}
+	}
+}
+
+func (s *Store) resolveSFNTaskCredentialRole(accountID, roleARN string) (string, error) {
+	roleAccount, roleName, ok := sts.ParseRoleARN(roleARN)
+	if !ok {
+		return "", fmt.Errorf("task credentials role must be a valid IAM role ARN")
+	}
+	if roleAccount != accountID {
+		return "", fmt.Errorf("task credentials role must be in the same account")
+	}
+	if _, _, err := s.GetRole(accountID, roleName); err != nil {
+		return "", fmt.Errorf("task credentials role not found")
+	}
+	return strings.TrimSpace(roleARN), nil
+}
+
+type sfnSQSBody struct {
+	ID   string
+	Body []byte
+}
+
+type sfnSQSSuccess struct {
+	ID        string `json:"Id,omitempty"`
+	MessageID string `json:"MessageId"`
+}
+
+func sfnSQSParameterBodies(parametersJSON string) (bodies []sfnSQSBody, mode bool, err error) {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(parametersJSON), &obj); err != nil {
+		return nil, false, fmt.Errorf("task parameters are not a JSON object")
+	}
+	if raw, ok := obj["Entries"]; ok {
+		arr, ok := raw.([]any)
+		if !ok {
+			return nil, true, fmt.Errorf("Entries must be an array")
+		}
+		bodies, err = sfnSQSBodiesFromList(arr)
+		return bodies, true, err
+	}
+	if raw, ok := obj["Messages"]; ok {
+		arr, ok := raw.([]any)
+		if !ok {
+			return nil, true, fmt.Errorf("Messages must be an array")
+		}
+		bodies, err = sfnSQSBodiesFromList(arr)
+		return bodies, true, err
+	}
+	if raw, ok := obj["MessageBody"]; ok {
+		body, berr := sfnMessageBodyBytes(raw)
+		if berr != nil {
+			return nil, true, berr
+		}
+		return []sfnSQSBody{{Body: body}}, true, nil
+	}
+	return nil, false, nil
+}
+
+func sfnSQSBodiesFromList(arr []any) ([]sfnSQSBody, error) {
+	out := make([]sfnSQSBody, 0, len(arr))
+	for i, item := range arr {
+		obj, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("message %d must be an object with MessageBody", i)
+		}
+		raw, ok := obj["MessageBody"]
+		if !ok {
+			return nil, fmt.Errorf("message %d missing MessageBody", i)
+		}
+		body, err := sfnMessageBodyBytes(raw)
+		if err != nil {
+			return nil, fmt.Errorf("message %d: %w", i, err)
+		}
+		id, _ := obj["Id"].(string)
+		out = append(out, sfnSQSBody{ID: id, Body: body})
+	}
+	return out, nil
+}
+
+func sfnMessageBodyBytes(v any) ([]byte, error) {
+	switch t := v.(type) {
+	case string:
+		return []byte(t), nil
+	case nil:
+		return nil, fmt.Errorf("MessageBody is null")
+	default:
+		b, err := json.Marshal(t)
+		if err != nil {
+			return nil, fmt.Errorf("MessageBody: %w", err)
+		}
+		return b, nil
+	}
+}
+
+func (s *Store) sfnSendSQSBodies(queueAccount, queueName string, bodies []sfnSQSBody) (string, error) {
+	sent := make([]sfnSQSSuccess, 0, len(bodies))
+	for _, body := range bodies {
+		msg, err := s.SendMessage(queueAccount, queueName, body.Body, false, nil, "", nil)
+		if err != nil {
+			return "", err
+		}
+		sent = append(sent, sfnSQSSuccess{ID: body.ID, MessageID: msg.MessageID})
+	}
+	out, err := json.Marshal(map[string]any{"Successful": sent})
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }

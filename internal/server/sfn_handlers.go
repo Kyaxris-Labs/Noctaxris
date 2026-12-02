@@ -263,8 +263,27 @@ func (s *Server) sfnStartExecution(
 			"User is not authorized to perform states:StartExecution.", readOnly, eventID, verified)
 		return
 	}
-	invoke := func(resourceARN, inputJSON string) (string, error) {
-		return s.sfnInvokeLambdaTask(r, verified.AccountID, resourceARN, inputJSON)
+	sm, err := s.store.GetSFNStateMachine(verified.AccountID, smARN)
+	if errors.Is(err, store.ErrSFNStateMachineNotFound) {
+		s.writeSFNError(w, r, body, requestID, http.StatusBadRequest, "StateMachineDoesNotExist",
+			"State machine does not exist.", readOnly, eventID, verified)
+		return
+	}
+	if err != nil {
+		s.writeSFNError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to start execution.", readOnly, eventID, verified)
+		return
+	}
+	// Task Credentials.RoleArn uses the same caller PassRole check as state machine RoleArn.
+	for _, roleARN := range store.SFNTaskCredentialRoleARNs(sm.Definition) {
+		if err := s.checkSFNPassRole(verified, roleARN); err != nil {
+			s.writeSFNError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+				err.Error(), readOnly, eventID, verified)
+			return
+		}
+	}
+	invoke := func(ctx store.SFNTaskContext) (string, error) {
+		return s.sfnInvokeLambdaTask(r, verified.AccountID, ctx.ResourceARN, ctx.InputJSON)
 	}
 	exec, err := s.store.StartSFNExecution(verified.AccountID, s.sfnRegion(verified), smARN, name, input, invoke)
 	if errors.Is(err, store.ErrSFNStateMachineNotFound) {
@@ -294,8 +313,8 @@ func (s *Server) sfnInvokeLambdaTask(r *http.Request, smAccountID, resourceARN, 
 	if err != nil {
 		return "", fmt.Errorf("resolve function: %w", err)
 	}
-	// Authz is enforced in-store via the state machine RoleArn session (or states
-	// service principal resource policy) before this callback runs.
+	// Authz is enforced in-store via the resolved task role (Credentials.RoleArn,
+	// otherwise the state machine RoleArn) before this callback runs.
 	result, err := s.executeLambdaInvoke(r.Context(), accountID, functionName, fn, executedVersion, inputJSON)
 	if err != nil {
 		return "", err

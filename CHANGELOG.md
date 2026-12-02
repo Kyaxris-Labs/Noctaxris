@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- SSM Command documents (`CreateDocument`, `GetDocument`, `DescribeDocument`, `ListDocuments`, `DeleteDocument`). `SendCommand` checks `ssm:resourceTag` on each instance, substitutes `{{ssm:name}}` and `{{ssm-secure:name}}` only when the caller can read the parameter, and records stdout and stderr separately. Stopped instances are not executed. `DescribeInstanceInformation` lists instance state.
+- CodeBuild webhook filters accept `ACTOR_ACCOUNT_ID`. A pull-request event can run the `build` phase from the supplied buildspec under the project role. AppConfig `StartDeployment` accepts `AppConfig.AllAtOnce` and rejects an unknown strategy id.
 - Opt-in OIDC issuer (`NOCTAXRIS_OIDC_ISSUER_ENABLE`, `NOCTAXRIS_OIDC_ISSUER_URL`). Discovery and JWKS are public when the flag is on. `POST /token` requires the management account root. `AssumeRoleWithWebIdentity` verifies that issuer in-process.
 - Cognito identity pools: `GetId` and `GetCredentialsForIdentity` are unsigned. An unauthenticated role is minted only when that pool allows it and has a role in the same account. A login token is checked against the user pool JWKS.
 - ECR `GetDownloadUrlForLayer` returns a short-lived blob URL. `BatchGetImage` returns the manifest body. A tag can point at a manifest list, and a digest fetch returns that object's media type.

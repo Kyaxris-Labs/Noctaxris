@@ -226,8 +226,14 @@ func (s *Store) continueSFNExecution(pending sfnPendingTask, currentInput string
 			{Type: "ExecutionFailed", DetailsMap: map[string]any{"error": "InvalidDefinition", "cause": err.Error()}},
 		})
 	}
-	wrapped := s.wrapSFNTaskInvoker(pending.AccountID, pending.RoleARN, pending.StateMachineARN, nil)
-	output, status, errCode, cause, hist, wait := runSFNStates(def.States, pending.Next, currentInput, wrapped)
+	env := sfnRunEnv{
+		accountID:       pending.AccountID,
+		machineRole:     pending.RoleARN,
+		stateMachineARN: pending.StateMachineARN,
+		invoke:          s.wrapSFNTaskInvoker(pending.AccountID, pending.StateMachineARN, nil),
+		store:           s,
+	}
+	output, status, errCode, cause, hist, wait := runSFNStates(def.States, pending.Next, currentInput, env)
 	for _, h := range hist {
 		_ = s.appendSFNHistory(pending.ExecutionARN, h.Type, h.DetailsMap)
 	}
