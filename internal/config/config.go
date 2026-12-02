@@ -231,7 +231,10 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("NOCTAXRIS_OIDC_CI_MINT requires NOCTAXRIS_OIDC_CI_SUB and NOCTAXRIS_OIDC_CI_AUD (1 to 128 characters from A-Za-z0-9_.:@/-)")
 		}
 	}
-	if !cfg.OIDCIssuerEnable || strings.TrimSpace(cfg.OIDCClientID) != "" {
+	// A URL without the in-process issuer still seeds an IAM provider, so the
+	// client id is required. The in-process issuer may omit it. A set client
+	// id is always checked.
+	if strings.TrimSpace(cfg.OIDCClientID) != "" || (strings.TrimSpace(cfg.OIDCIssuerURL) != "" && !cfg.OIDCIssuerEnable) {
 		if err := validate.OIDCClientID(cfg.OIDCClientID); err != nil {
 			return Config{}, fmt.Errorf("NOCTAXRIS_OIDC_CLIENT_ID: %w", err)
 		}
