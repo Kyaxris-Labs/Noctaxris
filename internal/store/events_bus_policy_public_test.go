@@ -69,6 +69,14 @@ func TestPutEventBusPolicyPublicPrincipal(t *testing.T) {
 	if !errors.Is(st.PutEventBusPolicy(account, "policy-bus", federated), store.ErrEventBusPublicPolicy) {
 		t.Fatal(`Principal {"Federated":"*"} must be PublicPolicyException`)
 	}
+	forAll := `{"Version":"2012-10-17","Statement":[{"Sid":"Public","Effect":"Allow","Principal":"*","Action":"events:PutEvents","Resource":"*","Condition":{"ForAllValues:StringEquals":{"aws:SourceAccount":"123456789012"}}}]}`
+	if !errors.Is(st.PutEventBusPolicy(account, "policy-bus", forAll), store.ErrEventBusPublicPolicy) {
+		t.Fatal("ForAllValues on an unset source account must not count as an account limit")
+	}
+	nameDigits := `{"Version":"2012-10-17","Statement":[{"Sid":"Public","Effect":"Allow","Principal":"*","Action":"events:PutEvents","Resource":"*","Condition":{"ArnLike":{"aws:PrincipalArn":"arn:aws:iam::*:role/*123456789012*"}}}]}`
+	if !errors.Is(st.PutEventBusPolicy(account, "policy-bus", nameDigits), store.ErrEventBusPublicPolicy) {
+		t.Fatal("a 12-digit run inside a wildcard account ARN must not count as an account limit")
+	}
 
 	bus, err := st.DescribeEventBus(account, "policy-bus")
 	if err != nil {

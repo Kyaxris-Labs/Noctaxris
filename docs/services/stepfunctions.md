@@ -2,7 +2,7 @@
 
 **Status:** shipped (lab core)
 
-Standard state machines with a small ASL subset. Executions run synchronously in-process unless a Task pauses on `.waitForTaskToken` (status stays `RUNNING` until `SendTaskSuccess` / `SendTaskFailure`). Identity authz. PassRole for `RoleArn` with `states.amazonaws.com` trust. Definitions that contain Task require `roleArn` at create time. Task delivery uses the state machine `RoleArn` session (or a target resource policy Allow for `states.amazonaws.com`) for Lambda Invoke and built-in SQS/SNS/EventBridge Tasks; foreign SQS/Lambda/SNS targets require RoleArn session Allow **and** destination resource policy. EventBridge PutEvents Tasks also dual-eval the bus resource policy after RoleArn Allow. StartExecution callers are not used for Task resource access. EventBridge Scheduler may target a state machine ARN with RoleArn (`states:StartExecution`). EventBridge rule targets may omit RoleArn when a lab state-machine resource policy Allows `events.amazonaws.com` for `states:StartExecution` (AWS SFN has no resource-based policies; RoleArn remains the AWS-shaped path).
+Standard state machines with a small ASL subset. Executions run synchronously in-process unless a Task pauses on `.waitForTaskToken` (status stays `RUNNING` until `SendTaskSuccess` / `SendTaskFailure`). Identity authz. PassRole for `RoleArn` with `states.amazonaws.com` trust. Definitions that contain Task require `roleArn` at create time. Task delivery uses the state machine `RoleArn` session (or a target resource policy Allow for `states.amazonaws.com`) for Lambda Invoke and built-in SQS/SNS/EventBridge Tasks. A Task `Credentials.RoleArn` replaces that role for the task only when the state machine role's identity policy allows `iam:PassRole` on it. The check runs for HTTP `StartExecution` and for an EventBridge start. A missing role, a cross-account role, or a failed PassRole fails the execution and does not call the resource. Foreign SQS/Lambda/SNS targets require RoleArn session Allow **and** destination resource policy. EventBridge PutEvents Tasks also dual-eval the bus resource policy after RoleArn Allow. StartExecution callers are not used for Task resource access. EventBridge Scheduler may target a state machine ARN with RoleArn (`states:StartExecution`). EventBridge rule targets may omit RoleArn when a lab state-machine resource policy Allows `events.amazonaws.com` for `states:StartExecution` (AWS SFN has no resource-based policies; RoleArn remains the AWS-shaped path).
 
 ## Implemented
 
@@ -13,15 +13,15 @@ Standard state machines with a small ASL subset. Executions run synchronously in
 | Callbacks | `SendTaskSuccess`, `SendTaskFailure`, `SendTaskHeartbeat` (for `.waitForTaskToken` Tasks) |
 | Resource policy | Lab `PutResourcePolicy` / `GetResourcePolicy` / `DeleteResourcePolicy` on the state machine (for EventBridge RoleArn-less delivery; empty policy denies) |
 | ASL subset | `Pass`, `Succeed`, `Fail`, `Task`, `Choice`, `Wait`, `Parallel`, `Map` |
-| Task resources | Lambda (sync Invoke), SQS SendMessage, SNS Publish, EventBridge bus ARN (PutEvents); callback pause via `.waitForTaskToken` |
+| Task resources | Lambda (sync Invoke), SQS SendMessage, SNS Publish, EventBridge bus ARN (PutEvents); optional `Credentials.RoleArn`; callback pause via `.waitForTaskToken` |
 
-Lambda Task states call the same Invoke path as `lambda:InvokeFunction` after the state machine role (or `states.amazonaws.com` resource policy) Allows Invoke. Without nested compute (`DockerHost` empty), Lambda Task fails with `States.TaskFailed` / compute unavailable. SQS/SNS/EventBridge Tasks do not need Docker and resolve foreign SQS queue accounts from the Task ARN. EventBridge can target a state machine ARN with `RoleArn` or (lab) resource policy for StartExecution.
+Lambda Task states call the same Invoke path as `lambda:InvokeFunction` after the state machine role (or `states.amazonaws.com` resource policy) Allows Invoke. Without nested compute (`DockerHost` empty), Lambda Task fails with `States.TaskFailed` / compute unavailable. SQS/SNS/EventBridge Tasks do not need Docker and resolve foreign SQS queue accounts from the Task ARN. An SQS Task with `Parameters.Messages` or `Parameters.Entries` sends each `MessageBody`. The task result is the successful message ids, not the message body. A task with no message parameters still sends the state input once. EventBridge can target a state machine ARN with `RoleArn` or (lab) resource policy for StartExecution.
 
 ### ASL notes
 
 | State | Lab behavior |
 |-------|----------------|
-| `Choice` | `Choices[]` with `Variable` + one comparison operator + `Next`; optional `Default`. Operators: `StringEquals` / `StringGreaterThan` / `StringLessThan`, `NumericEquals` / `NumericGreaterThan` / `NumericLessThan`, `BooleanEquals`, `IsPresent`. `Variable` is top-level JSONPath only (`$.field`). And/Or/Not rejected at create. |
+| `Choice` | `Choices[]` with `Variable` plus one comparison, or one `And` / `Or` / `Not` composite, plus `Next`; optional `Default`. Operators: `StringEquals` / `StringGreaterThan` / `StringLessThan`, `NumericEquals` / `NumericGreaterThan` / `NumericLessThan`, `BooleanEquals`, `IsPresent`. `Variable` is `$.field` or a nested `$.a.b` path. A missing path does not match. An unknown operator or an empty composite fails validation. |
 | `Wait` | `Seconds` (int) or `SecondsPath` (`$.field` top-level). Sleep is clamped to **0–5 seconds** inclusive for sync lab executions (AWS allows much larger waits). No `Timestamp` in this lite. |
 | `Parallel` | `Branches[]` each `{ StartAt, States }`. Branches run **sequentially in-process** (not true concurrency); outputs merge into a JSON array; any branch `FAILED` fails the Parallel state. |
 | `Map` | `ItemsPath` (`$.field` selecting a JSON array) + `Iterator` `{ StartAt, States }`. Items run **sequentially in-process**; output is a JSON array of iterator outputs. Distributed Map / ItemProcessor / MaxConcurrency concurrency are out of lab scope. |
@@ -87,9 +87,8 @@ DEF='{"StartAt":"WaitCb","States":{"WaitCb":{"Type":"Task","Resource":"arn:aws:s
 
 - Activity workers (`CreateActivity` / `GetActivityTask`); Express workflows; Map distributed mode / ItemProcessor
 - Invoking the integration resource before pausing on `.waitForTaskToken` (lab pauses and emits the token only)
-- `Timestamp` Wait; nested JSONPath beyond top-level `$.field`
+- `Timestamp` Wait; JSONPath beyond dotted `$.a.b` reference paths
 - True concurrent Parallel / Map iterations (lab runs sequentially)
-- Choice And/Or/Not compound rules
 - `OutputPath` depth
 - EventBridge→SFN Lambda Tasks without a wired sync invoker
 - Heartbeat timeout enforcement (`HeartbeatSeconds` accepted as no-op extend)

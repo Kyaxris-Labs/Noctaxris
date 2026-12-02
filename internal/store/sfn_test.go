@@ -747,6 +747,10 @@ func TestSFNTaskCredentialsRoleArn(t *testing.T) {
 	if err := st.PutInlinePolicy(taskRole, "deliver", allow); err != nil {
 		t.Fatal(err)
 	}
+	pass := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:PassRole","Resource":"` + taskRole + `"}]}`
+	if err := st.PutInlinePolicy(smRole, "pass", pass); err != nil {
+		t.Fatal(err)
+	}
 	q, err := st.CreateQueue(account, "us-east-1", "127.0.0.1:4566", "sfn-cred-q", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -798,6 +802,22 @@ func TestSFNTaskCredentialsRoleArn(t *testing.T) {
 	}
 	if other.Status != "FAILED" || !strings.Contains(other.Cause, "same account") {
 		t.Fatalf("other account want FAILED same account, got %+v", other)
+	}
+
+	nopass, err := st.CreateRole(account, "sfn-cred-nopass", trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutInlinePolicy(nopass, "deliver", allow); err != nil {
+		t.Fatal(err)
+	}
+	called = false
+	denied := start(t, "sfn-cred-nopass", lambdaARN, nopass, "", spy)
+	if called {
+		t.Fatal("task role the state machine cannot pass still ran")
+	}
+	if denied.Status != "FAILED" || !strings.Contains(denied.Cause, "not allowed to pass") {
+		t.Fatalf("pass deny want FAILED, got %+v", denied)
 	}
 
 	called = false

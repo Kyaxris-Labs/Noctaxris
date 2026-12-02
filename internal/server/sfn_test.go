@@ -235,6 +235,10 @@ func TestSFNStartExecutionTaskCredentialsPassRole(t *testing.T) {
 	if err := st.PutInlinePolicy(taskRole, "send", allow); err != nil {
 		t.Fatal(err)
 	}
+	pass := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:PassRole","Resource":"` + taskRole + `"}]}`
+	if err := st.PutInlinePolicy(smRole, "pass", pass); err != nil {
+		t.Fatal(err)
+	}
 
 	createAndStart := func(t *testing.T, name, credRole string) *httptest.ResponseRecorder {
 		t.Helper()

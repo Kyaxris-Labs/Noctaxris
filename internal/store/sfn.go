@@ -758,7 +758,14 @@ func (e sfnRunEnv) taskRole(st sfnState) (string, error) {
 	if e.store == nil {
 		return "", fmt.Errorf("task credentials role cannot be resolved")
 	}
-	return e.store.resolveSFNTaskCredentialRole(e.accountID, cred)
+	resolved, err := e.store.resolveSFNTaskCredentialRole(e.accountID, cred)
+	if err != nil {
+		return "", err
+	}
+	if err := e.store.sfnMachineRoleCanPass(e.accountID, e.machineRole, resolved); err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
 func runSFNDefinition(definition, input string, env sfnRunEnv) (output, status, errCode, cause string, hist []sfnHist, wait *sfnTaskWait) {
@@ -1432,6 +1439,31 @@ func collectSFNCredentialRoles(states map[string]json.RawMessage, out *[]string)
 			collectSFNCredentialRoles(it.States, out)
 		}
 	}
+}
+
+func (s *Store) sfnMachineRoleCanPass(accountID, machineRole, taskRole string) error {
+	resolved, err := s.resolveSFNTaskCredentialRole(accountID, taskRole)
+	if err != nil {
+		return err
+	}
+	machineRole = strings.TrimSpace(machineRole)
+	roleAccount, roleName, ok := sts.ParseRoleARN(machineRole)
+	if !ok || roleAccount != accountID || roleName == "" {
+		return fmt.Errorf("state machine role cannot pass the task credentials role")
+	}
+	docs, err := s.identityPolicyDocsForRoleARN(machineRole)
+	if err != nil {
+		return fmt.Errorf("state machine role cannot pass the task credentials role")
+	}
+	principal := identity.RoleSessionPrincipal(accountID, roleName, "sfn-task", "ASIATEMP")
+	if authz.Evaluate(authz.RequestContext{
+		Principal: principal,
+		Action:    "iam:PassRole",
+		Resource:  resolved,
+	}, docs) != authz.Allow {
+		return fmt.Errorf("state machine role is not allowed to pass %s", resolved)
+	}
+	return nil
 }
 
 func (s *Store) resolveSFNTaskCredentialRole(accountID, roleARN string) (string, error) {

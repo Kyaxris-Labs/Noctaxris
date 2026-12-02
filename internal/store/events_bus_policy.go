@@ -3,15 +3,11 @@ package store
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/authz"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/identity"
 )
-
-// eventBusAccountID matches a 12-digit account id that is not part of a longer digit run.
-var eventBusAccountID = regexp.MustCompile(`(?:^|[^0-9])[0-9]{12}(?:[^0-9]|$)`)
 
 // ParseEventBusARN parses arn:aws:events:region:account:event-bus/NAME.
 func ParseEventBusARN(arn string) (region, accountID, busName string, ok bool) {
@@ -365,7 +361,11 @@ func eventBusConditionLimitsAccount(raw any) bool {
 		if !ok {
 			continue
 		}
-		base := eventBusConditionOperatorBase(op)
+		opName := strings.TrimSpace(op)
+		if strings.HasPrefix(opName, "ForAllValues:") {
+			continue
+		}
+		base := eventBusConditionOperatorBase(opName)
 		for key, value := range kv {
 			switch key {
 			case "aws:PrincipalAccount", "aws:SourceAccount":
@@ -457,10 +457,19 @@ func eventBusConditionStrings(raw any) []string {
 }
 
 func eventBusValueLimitsAccount(v string) bool {
-	if eventBusAccountID.MatchString(v) {
-		return true
+	v = strings.TrimSpace(v)
+	if strings.HasPrefix(v, "arn:") {
+		return eventBusAccountScopedARN(v)
 	}
-	return eventBusAccountScopedARN(v)
+	if len(v) != 12 {
+		return false
+	}
+	for _, c := range v {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func eventBusAccountScopedARN(v string) bool {

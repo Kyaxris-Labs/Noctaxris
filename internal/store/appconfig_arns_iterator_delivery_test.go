@@ -40,7 +40,9 @@ func TestRoute53HostedZoneARNAndMQTTBrokerAuthHook(t *testing.T) {
 	st.SetMQTTBrokerAuthHook(nil)
 	var nilStore *store.Store
 	nilStore.SetMQTTBrokerAuthHook(func() {})
-	_ = n
+	if n.Load() < 0 {
+		t.Fatal("hook counter")
+	}
 }
 
 func TestLookupKinesisShardIteratorPositiveNegative(t *testing.T) {
