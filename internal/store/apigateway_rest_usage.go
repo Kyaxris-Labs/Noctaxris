@@ -424,48 +424,61 @@ func (s *Store) ConsumeRestAPIKeyUsage(accountID, apiID, stage, apiKeyValue stri
 		now = time.Now()
 	}
 	now = now.UTC()
-	rows, err := s.db.Query(
-		`SELECT p.usage_plan_id, p.throttle_rate, p.throttle_burst, p.quota_limit, p.quota_period
-		 FROM apigw_api_keys ak
-		 INNER JOIN apigw_usage_plan_keys k
-		   ON k.account_id = ak.account_id AND k.api_key_id = ak.api_key_id
-		 INNER JOIN apigw_usage_plan_stages st
-		   ON st.account_id = k.account_id AND st.usage_plan_id = k.usage_plan_id
-		 INNER JOIN apigw_usage_plans p
-		   ON p.account_id = k.account_id AND p.usage_plan_id = k.usage_plan_id
-		 WHERE ak.account_id = ? AND ak.key_hash = ? AND ak.enabled != 0
-		   AND st.api_id = ? AND st.stage = ?`,
-		accountID, s.hashRestAPIKey(apiKeyValue), apiID, stage,
-	)
-	if err != nil {
-		return fmt.Errorf("usage plan lookup: %w", err)
-	}
-	defer rows.Close()
+	keyHash := s.hashRestAPIKey(apiKeyValue)
 	var plans []restUsageLimitRow
-	var keySeen bool
-	for rows.Next() {
-		var row restUsageLimitRow
-		if err := rows.Scan(&row.ID, &row.Throttle.RateLimit, &row.Throttle.BurstLimit, &row.Quota.Limit, &row.Quota.Period); err != nil {
-			return fmt.Errorf("usage plan lookup scan: %w", err)
+	err := withSQLiteBusyRetry(func() error {
+		rows, err := s.db.Query(
+			`SELECT p.usage_plan_id, p.throttle_rate, p.throttle_burst, p.quota_limit, p.quota_period
+			 FROM apigw_api_keys ak
+			 INNER JOIN apigw_usage_plan_keys k
+			   ON k.account_id = ak.account_id AND k.api_key_id = ak.api_key_id
+			 INNER JOIN apigw_usage_plan_stages st
+			   ON st.account_id = k.account_id AND st.usage_plan_id = k.usage_plan_id
+			 INNER JOIN apigw_usage_plans p
+			   ON p.account_id = k.account_id AND p.usage_plan_id = k.usage_plan_id
+			 WHERE ak.account_id = ? AND ak.key_hash = ? AND ak.enabled != 0
+			   AND st.api_id = ? AND st.stage = ?`,
+			accountID, keyHash, apiID, stage,
+		)
+		if err != nil {
+			return fmt.Errorf("usage plan lookup: %w", err)
 		}
-		keySeen = true
-		plans = append(plans, row)
+		defer rows.Close()
+		plans = nil
+		for rows.Next() {
+			var row restUsageLimitRow
+			if err := rows.Scan(&row.ID, &row.Throttle.RateLimit, &row.Throttle.BurstLimit, &row.Quota.Limit, &row.Quota.Period); err != nil {
+				return fmt.Errorf("usage plan lookup scan: %w", err)
+			}
+			plans = append(plans, row)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("usage plan lookup: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("usage plan lookup: %w", err)
-	}
-	if !keySeen {
+	if len(plans) == 0 {
 		return ErrAPIGatewayNotFound
 	}
 	var keyID string
-	if err := s.db.QueryRow(
-		`SELECT api_key_id FROM apigw_api_keys WHERE account_id = ? AND key_hash = ? AND enabled != 0`,
-		accountID, s.hashRestAPIKey(apiKeyValue),
-	).Scan(&keyID); err != nil {
-		if err == sql.ErrNoRows {
+	err = withSQLiteBusyRetry(func() error {
+		scanErr := s.db.QueryRow(
+			`SELECT api_key_id FROM apigw_api_keys WHERE account_id = ? AND key_hash = ? AND enabled != 0`,
+			accountID, keyHash,
+		).Scan(&keyID)
+		if scanErr == sql.ErrNoRows {
 			return ErrAPIGatewayNotFound
 		}
-		return fmt.Errorf("usage plan key: %w", err)
+		if scanErr != nil {
+			return fmt.Errorf("usage plan key: %w", scanErr)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	throttle, quota := tightestUsageLimits(plans)
 	if throttle != nil {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- REST usage plan lookup retries `SQLITE_BUSY`, so a concurrent quota check does not fail closed when the database is locked.
+
 ## 1.9.0
 
 Minor after 1.8.2: identity pools, registry pull, an opt-in issuer, command documents, IMDSv2, and task credentials. Docker Hub: `kyaxris/noctaxris` (`1.9.0`, `1.9`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
