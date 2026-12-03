@@ -82,7 +82,7 @@ func ec2TaskHostConfig(memoryMB int, extraHosts []string) *container.HostConfig 
 	if len(extraHosts) > 0 {
 		hosts = append(append([]string{}, hosts...), extraHosts...)
 	}
-	return &container.HostConfig{
+	hc := &container.HostConfig{
 		AutoRemove:  false,
 		NetworkMode: container.NetworkMode(EC2NetworkName),
 		ExtraHosts:  hosts,
@@ -91,6 +91,8 @@ func ec2TaskHostConfig(memoryMB int, extraHosts []string) *container.HostConfig 
 		SecurityOpt: append([]string(nil), sec.SecurityOpt...),
 		Resources:   nestedTaskResources(sec),
 	}
+	applyEC2PortPublish(hc)
+	return hc
 }
 
 // StartEC2Instance creates and starts a keep-alive EC2 lab container.

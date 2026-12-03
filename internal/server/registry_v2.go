@@ -253,16 +253,37 @@ func verifiedFromRegistryPrincipal(accountID, principalARN string) *authn.Verifi
 	if accountID == "" || principalARN == "" {
 		return nil
 	}
-	p, ok := principalFromARN(accountID, principalARN)
+	// The principal ARN carries its own account. The token account is the
+	// repository owner and may differ on a cross-account pull, so resolve the
+	// principal under the ARN account first and fall back to the token account.
+	arnAccount := arnAccountID(principalARN)
+	if arnAccount == "" {
+		arnAccount = accountID
+	}
+	resolvedAccount := arnAccount
+	p, ok := principalFromARN(arnAccount, principalARN)
+	if !ok && arnAccount != accountID {
+		p, ok = principalFromARN(accountID, principalARN)
+		resolvedAccount = accountID
+	}
 	if !ok {
 		return nil
 	}
 	return &authn.Verified{
 		Principal: p,
-		AccountID: accountID,
+		AccountID: resolvedAccount,
 		Region:    store.DefaultECRRegion,
 		Service:   registryServiceName,
 	}
+}
+
+// arnAccountID extracts the account segment from a well-formed IAM or STS ARN.
+func arnAccountID(arn string) string {
+	parts := strings.Split(strings.TrimSpace(arn), ":")
+	if len(parts) >= 5 && parts[0] == "arn" && parts[4] != "" {
+		return parts[4]
+	}
+	return ""
 }
 
 func principalFromARN(accountID, arn string) (identity.Principal, bool) {

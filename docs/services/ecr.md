@@ -19,7 +19,7 @@ Repository URI for docker login and push: `127.0.0.1:4566/ACCOUNT/REPOSITORY` (a
 
 `BatchGetImage` returns `imageManifest` as the stored manifest document. `imageDigest` and `imageTag` stay on `imageId`. An `imageTag` that points at an index returns the index document. An `imageDigest` of a platform manifest returns that document.
 
-`GetDownloadUrlForLayer` returns `downloadUrl` for an uploaded blob at `http://<listen>/v2/<account>/<repository>/blobs/<digest>?token=<registry token>`. The token is issued with `IssueAuthorizationToken` and expires after 15 minutes. Blob GET and HEAD accept that query token. Other registry methods do not. A missing blob is `LayersNotFoundException` and does not include a URL.
+`GetDownloadUrlForLayer` returns `downloadUrl` for an uploaded blob at `<origin>/v2/<account>/<repository>/blobs/<digest>?token=<registry token>`. `NOCTAXRIS_PUBLIC_URL` pins the origin. Empty uses a non-loopback request Host, otherwise the listen address. The scheme is `https` when the pinned URL is `https` or the API request is TLS. The token is issued with `IssueAuthorizationToken` and expires after 15 minutes. Blob GET and HEAD accept that query token. Other registry methods do not. A missing blob is `LayersNotFoundException` and does not include a URL.
 
 ### Authz notes
 
@@ -33,7 +33,7 @@ Registry V2 (`/v2/...`) validates the ECR authorization token, then runs the sam
 
 `CreateRepository` uses identity `EvaluateFull` on the repository ARN (no policy yet).
 
-Pass `registryId` with `DescribeRepositories` or `BatchGetImage` to address another lab account registry.
+Pass `registryId` with `DescribeRepositories` or `BatchGetImage` to address another account registry. A list of another registry returns only repositories the caller is allowed to see. An identity Allow on `Resource: *` does not list a foreign repository that has no policy.
 
 ## How to verify / CLI smoke
 

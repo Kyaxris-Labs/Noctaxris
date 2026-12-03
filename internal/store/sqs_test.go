@@ -61,6 +61,15 @@ func TestCreateQueueGetList(t *testing.T) {
 		t.Fatalf("byURL=%+v", byURL)
 	}
 
+	// A published host still resolves the queue created on the listen URL.
+	byPublished, err := st.GetQueueByURL("http://203.0.113.10:14575/000000000001/jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byPublished.QueueName != "jobs" || byPublished.AccountID != account {
+		t.Fatalf("byPublished=%+v", byPublished)
+	}
+
 	if _, err := st.GetQueue(account, "missing"); !errors.Is(err, store.ErrNoSuchQueue) {
 		t.Fatalf("want ErrNoSuchQueue, got %v", err)
 	}

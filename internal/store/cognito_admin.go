@@ -24,6 +24,44 @@ func (s *Store) EnsureCognitoAdminSchema() error {
 	return EnsureCognitoAdminSchema(s.db)
 }
 
+// cognitoUserAttrsForPool loads stored attributes per username for one pool.
+func (s *Store) cognitoUserAttrsForPool(accountID, poolID string) (map[string][]CognitoUserAttribute, error) {
+	if err := s.EnsureCognitoForgotAttrsSchema(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(
+		`SELECT username, attr_name, attr_value
+		 FROM cognito_user_attributes WHERE account_id = ? AND pool_id = ?
+		 ORDER BY username, attr_name`,
+		accountID, poolID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("cognito user attrs: %w", err)
+	}
+	defer rows.Close()
+	out := map[string][]CognitoUserAttribute{}
+	for rows.Next() {
+		var username string
+		var attr CognitoUserAttribute
+		if err := rows.Scan(&username, &attr.Name, &attr.Value); err != nil {
+			return nil, fmt.Errorf("cognito user attrs: %w", err)
+		}
+		out[username] = append(out[username], attr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("cognito user attrs: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) cognitoUserAttrsForUser(accountID, poolID, username string) ([]CognitoUserAttribute, error) {
+	attrsByUser, err := s.cognitoUserAttrsForPool(accountID, poolID)
+	if err != nil {
+		return nil, err
+	}
+	return attrsByUser[username], nil
+}
+
 // AdminGetCognitoUser returns a pool user (password never returned).
 func (s *Store) AdminGetCognitoUser(accountID, poolID, username string) (CognitoUser, error) {
 	if err := s.EnsureCognitoAdminSchema(); err != nil {
@@ -51,6 +89,11 @@ func (s *Store) AdminGetCognitoUser(accountID, poolID, username string) (Cognito
 		return CognitoUser{}, fmt.Errorf("admin get user: %w", err)
 	}
 	u.Enabled = enabled == 1
+	attrs, err := s.cognitoUserAttrsForUser(accountID, poolID, u.Username)
+	if err != nil {
+		return CognitoUser{}, err
+	}
+	u.Attributes = append([]CognitoUserAttribute{{Name: "sub", Value: u.Sub}}, attrs...)
 	return u, nil
 }
 
@@ -91,6 +134,14 @@ func (s *Store) ListCognitoUsers(accountID, poolID string) ([]CognitoUser, error
 	}
 	if out == nil {
 		out = []CognitoUser{}
+	}
+	attrsByUser, err := s.cognitoUserAttrsForPool(accountID, poolID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		attrs := append([]CognitoUserAttribute{{Name: "sub", Value: out[i].Sub}}, attrsByUser[out[i].Username]...)
+		out[i].Attributes = attrs
 	}
 	return out, nil
 }
@@ -150,6 +201,10 @@ func (s *Store) AdminDeleteCognitoUser(accountID, poolID, username string) error
 	}
 	_, _ = s.db.Exec(
 		`DELETE FROM cognito_refresh_tokens WHERE account_id = ? AND pool_id = ? AND username = ?`,
+		accountID, poolID, username,
+	)
+	_, _ = s.db.Exec(
+		`DELETE FROM cognito_user_attributes WHERE account_id = ? AND pool_id = ? AND username = ?`,
 		accountID, poolID, username,
 	)
 	res, err := s.db.Exec(

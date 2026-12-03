@@ -7,15 +7,21 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris/internal/catalog"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/compute"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/authn"
+	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/sts"
 	ec2svc "github.com/Kyaxris-Labs/Noctaxris/internal/services/ec2"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/store"
 )
 
 const defaultEC2Endpoint = "http://host.docker.internal:4566"
+
+// ec2IMDSSessionName labels the role session minted for an instance profile
+// so IMDS credentials are attributable to the instance.
+const ec2IMDSSessionName = "ec2-imds"
 
 func (s *Server) handleEC2(
 	w http.ResponseWriter,
@@ -208,6 +214,36 @@ func (s *Server) startEC2ContainerWithProfile(
 	if profile == "" {
 		profile = strings.TrimSpace(inst.IamInstanceProfile)
 	}
+	// An instance profile surfaces role credentials through IMDS. Mint the
+	// role resolveInstanceProfileRoleARN already used for PassRole. The
+	// sidecar returns that session and does not mint keys. A resolve or mint
+	// failure leaves the credentials path at 404.
+	roleSession := compute.EC2IMDSRoleSession{}
+	metaRole := ""
+	if profile != "" {
+		roleARN, roleErr := s.resolveInstanceProfileRoleARN(accountID, profile)
+		if roleErr != nil || strings.TrimSpace(roleARN) == "" {
+			if roleErr != nil {
+				log.Printf("ec2: IMDS role for %s: %v (instance still running)", inst.InstanceID, roleErr)
+			}
+		} else if minted, mintErr := s.mintRoleSessionEnv(roleARN, ec2IMDSSessionName, endpoint, region); mintErr == nil {
+			roleSession = compute.EC2IMDSRoleSession{
+				AccessKeyID:     minted["AWS_ACCESS_KEY_ID"],
+				SecretAccessKey: minted["AWS_SECRET_ACCESS_KEY"],
+				Token:           minted["AWS_SESSION_TOKEN"],
+				Expiration:      s.tokenExpiresAt(defaultSessionDuration).UTC().Format(time.RFC3339),
+				LastUpdated:     time.Now().UTC().Format(time.RFC3339),
+			}
+			if _, roleName, ok := sts.ParseRoleARN(roleARN); ok {
+				if i := strings.LastIndex(roleName, "/"); i >= 0 {
+					roleName = roleName[i+1:]
+				}
+				metaRole = roleName
+			}
+		} else {
+			log.Printf("ec2: IMDS role session for %s: %v (instance still running)", inst.InstanceID, mintErr)
+		}
+	}
 	started, err := cli.StartEC2Instance(ctx, compute.EC2RunOpts{
 		ImageURI:           pullRef,
 		Env:                env,
@@ -218,7 +254,8 @@ func (s *Server) startEC2ContainerWithProfile(
 		RegistryPassword:   password,
 		InstanceID:         inst.InstanceID,
 		AMIID:              inst.ImageID,
-		IamInstanceProfile: profile,
+		IamInstanceProfile: metaRole,
+		RoleSession:        roleSession,
 		UserData:           inst.UserData,
 	})
 	if err != nil {
@@ -476,7 +513,12 @@ func (s *Server) ec2StartInstances(
 		prevName, prevCode := inst.StateName, inst.StateCode
 		_ = s.store.SetEC2InstanceState(verified.AccountID, region, id, store.EC2StatePending)
 		currentName, currentCode := store.EC2StatePending, store.EC2StateCodePending
-		if inst.ContainerID != "" && strings.TrimSpace(s.cfg.DockerHost) != "" {
+		if inst.ContainerID == "" && strings.TrimSpace(s.cfg.DockerHost) == "" && s.cfg.SSMLocalExec {
+			// Engine-less deployment with SSM local exec: a started instance
+			// runs its commands locally, so promote the state machine.
+			_ = s.store.SetEC2InstanceState(verified.AccountID, region, id, store.EC2StateRunning)
+			currentName, currentCode = store.EC2StateRunning, store.EC2StateCodeRunning
+		} else if inst.ContainerID != "" && strings.TrimSpace(s.cfg.DockerHost) != "" {
 			if cli, cerr := s.computeClient(); cerr == nil && cli != nil {
 				if err := cli.StartStoppedEC2Instance(r.Context(), inst.ContainerID); err == nil {
 					_ = s.store.SetEC2InstanceState(verified.AccountID, region, id, store.EC2StateRunning)

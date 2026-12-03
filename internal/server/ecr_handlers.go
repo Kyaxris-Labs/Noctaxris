@@ -354,18 +354,64 @@ func (s *Server) ecrDescribeRepositories(
 		return
 	}
 
+	registryID := ecrRegistryID(params, verified)
+	if registryID != verified.AccountID {
+		s.ecrDescribeForeignRepositories(w, r, body, requestID, eventID, verified, readOnly, registryID, names)
+		return
+	}
 	if !s.authorize(verified, catalog.ActionECRDescribeRepositories, "*") {
 		s.writeECRError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
 			"User is not authorized to perform ecr:DescribeRepositories.", readOnly, eventID, verified)
 		return
 	}
-	repos, err := s.store.DescribeRepositories(verified.AccountID, names)
+	repos, err := s.store.DescribeRepositories(registryID, names)
 	if err != nil {
 		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to describe repositories.", readOnly, eventID, verified)
 		return
 	}
-	payload, err := ecrsvc.DescribeRepositoriesJSON(repos, verified.AccountID)
+	payload, err := ecrsvc.DescribeRepositoriesJSON(repos, registryID)
+	if err != nil {
+		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to build response.", readOnly, eventID, verified)
+		return
+	}
+	s.writeECROK(w, requestID, payload)
+	s.writeSuccessAudit(r, requestID, eventID, verified, ecrEventSource, "DescribeRepositories", readOnly)
+}
+
+// ecrDescribeForeignRepositories lists another account's repositories and
+// returns only those authorizeECR allows. An identity Allow on Resource *
+// is not enough: cross-account still needs the repository policy.
+func (s *Server) ecrDescribeForeignRepositories(
+	w http.ResponseWriter,
+	r *http.Request,
+	body []byte,
+	requestID, eventID string,
+	verified *authn.Verified,
+	readOnly bool,
+	registryID string,
+	names []string,
+) {
+	repos, err := s.store.DescribeRepositories(registryID, names)
+	if err != nil {
+		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to describe repositories.", readOnly, eventID, verified)
+		return
+	}
+	visible := make([]store.Repository, 0, len(repos))
+	for _, repo := range repos {
+		policy, polErr := s.ecrRepositoryPolicy(registryID, repo.Name)
+		if polErr != nil {
+			s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+				"Unable to load repository policy.", readOnly, eventID, verified)
+			return
+		}
+		if s.authorizeECR(verified, catalog.ActionECRDescribeRepositories, repo.ARN, policy) {
+			visible = append(visible, repo)
+		}
+	}
+	payload, err := ecrsvc.DescribeRepositoriesJSON(visible, registryID)
 	if err != nil {
 		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to build response.", readOnly, eventID, verified)
@@ -394,9 +440,9 @@ func (s *Server) ecrDeleteRepository(
 			"User is not authorized to perform ecr:DeleteRepository.", readOnly, eventID, verified)
 		return
 	}
-	if err := s.store.DeleteRepository(verified.AccountID, name); errors.Is(err, store.ErrRepositoryNotFound) {
+	if err := s.store.DeleteRepository(meta.accountID, name); errors.Is(err, store.ErrRepositoryNotFound) {
 		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "RepositoryNotFoundException",
-			"The repository with name '"+name+"' does not exist in the registry with id '"+verified.AccountID+"'.", readOnly, eventID, verified)
+			"The repository with name '"+name+"' does not exist in the registry with id '"+meta.accountID+"'.", readOnly, eventID, verified)
 		return
 	} else if err != nil {
 		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
@@ -463,7 +509,7 @@ func (s *Server) ecrGetRepositoryPolicy(
 			"User is not authorized to perform ecr:GetRepositoryPolicy.", readOnly, eventID, verified)
 		return
 	}
-	policy, err := s.store.GetRepositoryPolicy(verified.AccountID, name)
+	policy, err := s.store.GetRepositoryPolicy(meta.accountID, name)
 	if errors.Is(err, store.ErrNoSuchResourcePolicy) {
 		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "RepositoryPolicyNotFoundException",
 			"Repository policy does not exist for the repository with name '"+name+"'.", readOnly, eventID, verified)
@@ -471,7 +517,7 @@ func (s *Server) ecrGetRepositoryPolicy(
 	}
 	if errors.Is(err, store.ErrRepositoryNotFound) {
 		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "RepositoryNotFoundException",
-			"The repository with name '"+name+"' does not exist in the registry with id '"+verified.AccountID+"'.", readOnly, eventID, verified)
+			"The repository with name '"+name+"' does not exist in the registry with id '"+meta.accountID+"'.", readOnly, eventID, verified)
 		return
 	}
 	if err != nil {
@@ -479,7 +525,7 @@ func (s *Server) ecrGetRepositoryPolicy(
 			"Unable to get repository policy.", readOnly, eventID, verified)
 		return
 	}
-	payload, err := ecrsvc.GetRepositoryPolicyJSON(name, verified.AccountID, policy)
+	payload, err := ecrsvc.GetRepositoryPolicyJSON(name, meta.accountID, policy)
 	if err != nil {
 		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to build response.", readOnly, eventID, verified)
@@ -621,7 +667,8 @@ func (s *Server) ecrGetDownloadUrlForLayer(
 			"Unable to issue layer download token.", readOnly, eventID, verified)
 		return
 	}
-	downloadURL := ecrLayerDownloadURL(s.ecrListenHost(), meta.accountID, name, digest, token)
+	scheme, host := s.publicRequestOrigin(r)
+	downloadURL := ecrLayerDownloadURL(scheme, host, meta.accountID, name, digest, token)
 	if !strings.Contains(downloadURL, "token=") {
 		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to build layer download URL.", readOnly, eventID, verified)
@@ -663,9 +710,57 @@ func (s *Server) ecrListenHost() string {
 	return host
 }
 
-func ecrLayerDownloadURL(host, accountID, repoName, digest, token string) string {
+// publicRequestOrigin is the scheme and host advertised in short-lived blob
+// URLs. A set PublicURL pins both. Otherwise the request Host wins when it is
+// a plain host or host:port and not loopback, so a client talking to the
+// published endpoint gets back a URL for the same origin. An empty or
+// unusable Host falls back to the listen address. The scheme follows TLS on
+// the request unless PublicURL sets http or https.
+func (s *Server) publicRequestOrigin(r *http.Request) (scheme, host string) {
+	scheme = "http"
+	if r != nil && r.TLS != nil {
+		scheme = "https"
+	}
+	if pinned := strings.TrimSpace(s.cfg.PublicURL); pinned != "" {
+		if parsed, err := url.Parse(pinned); err == nil && advertiseHostOK(parsed.Host) {
+			if parsed.Scheme == "http" || parsed.Scheme == "https" {
+				scheme = parsed.Scheme
+			}
+			return scheme, parsed.Host
+		}
+	}
+	if r != nil {
+		if host := strings.TrimSpace(r.Host); advertiseHostOK(host) && !isLoopbackHost(host) {
+			return scheme, host
+		}
+	}
+	return scheme, s.ecrListenHost()
+}
+
+// advertiseHostOK accepts a host or host:port. It rejects userinfo, paths,
+// and whitespace so a Host header cannot retarget the token URL.
+func advertiseHostOK(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	return !strings.ContainsAny(host, "/\\@ \t\r\n")
+}
+
+func isLoopbackHost(host string) bool {
+	h := host
+	if i := strings.LastIndex(h, ":"); i >= 0 && !strings.Contains(h[i:], "]") {
+		h = h[:i]
+	}
+	h = strings.Trim(h, "[]")
+	return h == "127.0.0.1" || h == "::1" || strings.EqualFold(h, "localhost")
+}
+
+func ecrLayerDownloadURL(scheme, host, accountID, repoName, digest, token string) string {
+	if scheme != "https" {
+		scheme = "http"
+	}
 	u := url.URL{
-		Scheme: "http",
+		Scheme: scheme,
 		Host:   host,
 		Path:   fmt.Sprintf("/v2/%s/%s/blobs/%s", accountID, repoName, digest),
 	}

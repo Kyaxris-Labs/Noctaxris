@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -508,6 +509,63 @@ func (s *Server) cognitoDeleteUserPoolClient(
 	s.writeSuccessAudit(r, requestID, eventID, verified, cognitoEventSource, "DeleteUserPoolClient", readOnly)
 }
 
+// parseCognitoUserAttributes validates the AdminCreateUser UserAttributes list.
+func parseCognitoUserAttributes(raw any) ([]store.CognitoUserAttribute, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil, errors.New("UserAttributes must be a list of Name/Value pairs")
+	}
+	out := make([]store.CognitoUserAttribute, 0, len(arr))
+	seen := map[string]struct{}{}
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, errors.New("UserAttributes entries must be objects")
+		}
+		name, _ := m["Name"].(string)
+		value, _ := m["Value"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, errors.New("UserAttributes Name is required")
+		}
+		if strings.EqualFold(name, "sub") {
+			return nil, errors.New("UserAttributes cannot set sub")
+		}
+		if !validCognitoAttributeName(name) || len(value) > 2048 {
+			return nil, fmt.Errorf("UserAttributes %s is invalid", name)
+		}
+		if value == "" {
+			return nil, fmt.Errorf("UserAttributes %s requires a non-empty Value", name)
+		}
+		if _, dup := seen[name]; dup {
+			return nil, fmt.Errorf("UserAttributes contains a duplicate %s", name)
+		}
+		seen[name] = struct{}{}
+		out = append(out, store.CognitoUserAttribute{Name: name, Value: value})
+	}
+	return out, nil
+}
+
+// validCognitoAttributeName accepts standard and custom attribute names.
+// sub is assigned by the store. Names stay short so a create cannot fill the attribute table.
+func validCognitoAttributeName(name string) bool {
+	if name == "" || len(name) > 32 {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == ':' || r == '_' || r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) cognitoAdminCreateUser(
 	w http.ResponseWriter, r *http.Request, body []byte, requestID, eventID string,
 	verified *authn.Verified, readOnly bool, params map[string]any,
@@ -515,12 +573,18 @@ func (s *Server) cognitoAdminCreateUser(
 	poolID, _ := params["UserPoolId"].(string)
 	username, _ := params["Username"].(string)
 	password, _ := params["TemporaryPassword"].(string)
+	attrs, err := parseCognitoUserAttributes(params["UserAttributes"])
+	if err != nil {
+		s.writeCognitoError(w, r, body, requestID, http.StatusBadRequest, "InvalidParameterException",
+			err.Error(), readOnly, eventID, verified)
+		return
+	}
 	if !s.authorize(verified, catalog.ActionCognitoAdminCreateUser, cognitoUserResource(verified, poolID, username)) {
 		s.writeCognitoError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
 			"User is not authorized to perform cognito-idp:AdminCreateUser.", readOnly, eventID, verified)
 		return
 	}
-	user, err := s.store.AdminCreateCognitoUser(verified.AccountID, poolID, username, password)
+	user, err := s.store.AdminCreateCognitoUser(verified.AccountID, poolID, username, password, attrs...)
 	if errors.Is(err, store.ErrCognitoNotFound) {
 		s.writeCognitoError(w, r, body, requestID, http.StatusBadRequest, "ResourceNotFoundException",
 			"User pool not found.", readOnly, eventID, verified)

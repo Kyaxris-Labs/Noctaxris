@@ -135,7 +135,7 @@ func globMatch(pattern, value string, questionWildcard bool) bool {
 				continue
 			}
 		}
-		if starP >= 0 {
+		if starP >= 0 && starV < len(value) {
 			starV++
 			pi = starP + 1
 			vi = starV

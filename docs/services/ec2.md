@@ -13,7 +13,9 @@ Query-protocol instance control plane (`Action=RunInstances`, credential scope `
 | `stopped` → `pending` → `running` | `docker start` (or create if never started); UserData is **not** re-run on restart |
 | → `shutting-down` → `terminated` | `docker rm -f` |
 
-Without `NOCTAXRIS_DOCKER_HOST` / engine, `RunInstances` still returns instance IDs in **`pending`** (honest; no synthetic `running`). Soft-skip SDK checks wait for `running`.
+Without `NOCTAXRIS_DOCKER_HOST` / engine, `RunInstances` still returns instance IDs in **`pending`** (honest; no synthetic `running`). Soft-skip SDK checks wait for `running`. With `NOCTAXRIS_SSM_LOCAL_EXEC=1` and no engine, `StartInstances` sets state `running` without a container so local Run Command has a running target. Nothing boots.
+
+`NOCTAXRIS_EC2_PORT_PUBLISH=1` plus `NOCTAXRIS_EC2_PORT_PUBLISH_PORTS` (comma-separated container ports) adds engine PortBindings on the nested instance. Default off. Those ports are not published on the host.
 
 ### AMI → Docker map
 
@@ -44,7 +46,7 @@ Every GET path below requires header `X-aws-ec2-metadata-token`. A missing token
 | `/latest/meta-data/local-ipv4` | Nested `noctaxris-ec2` address (also written to store for ENI/NLB) |
 | `/latest/meta-data/ami-id` | Launch ImageId |
 | `/latest/meta-data/iam/security-credentials/` | Role name when `IamInstanceProfile` / `.Name` / `.Arn` was set at RunInstances (persisted for create-on-StartInstances) |
-| `/latest/meta-data/iam/security-credentials/<role>` | JSON with `Code` `Success`, `Type` `AWS-HMAC`, `AccessKeyId`, `SecretAccessKey`, `Token`, `Expiration`, and `LastUpdated`. Values come from the metadata file written at registration. The sidecar does not mint keys. HTTP 404 when the instance has no role. |
+| `/latest/meta-data/iam/security-credentials/<role>` | JSON with `Code` `Success`, `Type` `AWS-HMAC`, `AccessKeyId`, `SecretAccessKey`, `Token`, `Expiration`, and `LastUpdated`. `RunInstances` mints that session for the role behind `IamInstanceProfile` after `iam:PassRole` for `ec2.amazonaws.com` succeeds. The sidecar does not mint keys. A missing profile, a profile that does not resolve, or a mint failure is HTTP 404. |
 
 ## Implemented
 

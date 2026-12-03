@@ -1,11 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -77,6 +80,14 @@ func (s *Server) ssmSendCommand(
 			}
 		}
 		allowed := s.authorizeSSMInstance(verified, catalog.ActionSSMSendCommand, resource, tags)
+		// AWS evaluates SendCommand against both the node and the document.
+		// The document check uses the node's tags as condition context so a
+		// tag-scoped allow keeps working, while a Deny on a built-in document
+		// stays effective even when the caller is allowed on the instance.
+		if allowed {
+			allowed = s.authorizeSSMInstance(verified, catalog.ActionSSMSendCommand,
+				ssmDocumentARN(region, verified.AccountID, documentName), tags)
+		}
 		if !allowed {
 			denied++
 			targets = append(targets, ssmSendTarget{id: id, allowed: false})
@@ -325,13 +336,18 @@ func (s *Server) execSSMShellOnInstance(
 	if err != nil {
 		return compute.ExecResult{ExitCode: 1}, store.SSMCommandStatusFailed, "instance not found"
 	}
-	if strings.TrimSpace(inst.ContainerID) == "" {
+	localExec := s.cfg.SSMLocalExec && strings.TrimSpace(inst.ContainerID) == ""
+	if !localExec && strings.TrimSpace(inst.ContainerID) == "" {
 		return compute.ExecResult{ExitCode: 1}, store.SSMCommandStatusFailed,
 			"instance has no nested container; start the instance before SendCommand"
 	}
 	if inst.StateName != store.EC2StateRunning {
 		return compute.ExecResult{ExitCode: 1}, store.SSMCommandStatusFailed,
 			"instance is not running (state=" + inst.StateName + ")"
+	}
+
+	if localExec {
+		return s.execSSMLocalShell(commands, timeoutSeconds)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds+5)*time.Second)
@@ -377,6 +393,57 @@ func (s *Server) execSSMShellOnInstance(
 		return compute.ExecResult{ExitCode: 1, Stderr: err.Error()}, store.SSMCommandStatusFailed, err.Error()
 	}
 	return res, "", ""
+}
+
+// execSSMLocalShell runs the joined script as a local process for opt-in
+// single-container deployments (NOCTAXRIS_SSM_LOCAL_EXEC). The script runs
+// as the server user and can read files that user can read. The child
+// environment is only PATH and a temporary HOME, so server secrets are not
+// exported. This is not a nested container.
+func (s *Server) execSSMLocalShell(commands []string, timeoutSeconds int) (compute.ExecResult, string, string) {
+	script := strings.Join(commands, "\n")
+	if strings.TrimSpace(script) == "" {
+		script = "true"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds)*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", script)
+	cmd.Dir = os.TempDir()
+	cmd.Env = ssmLocalExecEnv()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	exitCode := 1
+	if cmd.ProcessState != nil {
+		exitCode = cmd.ProcessState.ExitCode()
+		if exitCode < 0 {
+			exitCode = 1
+		}
+	}
+	res := compute.ExecResult{
+		Stdout:   stdout.String(),
+		Stderr:   stderr.String(),
+		ExitCode: exitCode,
+	}
+	if runErr != nil {
+		if errors.Is(runErr, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
+			return res, store.SSMCommandStatusTimedOut, "Timed out after " + fmt.Sprintf("%d", timeoutSeconds) + "s"
+		}
+		if res.Stderr == "" {
+			res.Stderr = runErr.Error()
+		}
+	}
+	return res, "", ""
+}
+
+// ssmLocalExecEnv is the only environment a local Run Command script receives.
+func ssmLocalExecEnv() []string {
+	path := os.Getenv("PATH")
+	if path == "" {
+		path = "/usr/bin:/bin"
+	}
+	return []string{"PATH=" + path, "HOME=" + os.TempDir()}
 }
 
 func ssmParametersMap(v any) map[string][]string {

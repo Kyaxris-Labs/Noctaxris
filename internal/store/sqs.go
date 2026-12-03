@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -35,12 +36,12 @@ const (
 	// FIFODedupWindow is the lab deduplication window for FIFO queues.
 	FIFODedupWindow = 5 * time.Minute
 
-	attrVisibilityTimeout          = "VisibilityTimeout"
-	attrFifoQueue                  = "FifoQueue"
-	attrContentBasedDeduplication  = "ContentBasedDeduplication"
-	attrRedrivePolicy              = "RedrivePolicy"
-	attrRedriveAllowPolicy         = "RedriveAllowPolicy"
-	attrDelaySeconds               = "DelaySeconds"
+	attrVisibilityTimeout         = "VisibilityTimeout"
+	attrFifoQueue                 = "FifoQueue"
+	attrContentBasedDeduplication = "ContentBasedDeduplication"
+	attrRedrivePolicy             = "RedrivePolicy"
+	attrRedriveAllowPolicy        = "RedriveAllowPolicy"
+	attrDelaySeconds              = "DelaySeconds"
 
 	// sqsAttrNoctaxrisDlqSourceArn is set on messages redriven to a DLQ (lab provenance).
 	sqsAttrNoctaxrisDlqSourceArn = "NoctaxrisDlqSourceArn"
@@ -147,7 +148,7 @@ func queueDelaySeconds(attrs map[string]string) int {
 }
 
 type redriveAllowPolicy struct {
-	RedrivePermission string   // allowAll | denyAll | byQueue
+	RedrivePermission string // allowAll | denyAll | byQueue
 	SourceQueueARNs   []string
 }
 
@@ -321,14 +322,52 @@ func (s *Store) GetQueue(accountID, queueName string) (Queue, error) {
 	return scanQueue(row)
 }
 
+// pathStyleQueueParts pulls account and name from a path-style queue URL
+// (SCHEME://HOST/ACCOUNT/NAME). Host and port are ignored so a published
+// listen address still resolves the queue created on the loopback listen URL.
+func pathStyleQueueParts(queueURL string) (accountID, queueName string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(queueURL))
+	if err != nil || u.Host == "" {
+		return "", "", false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) != 2 || !digits12(parts[0]) || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+func digits12(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // GetQueueByURL returns a queue by its URL or ErrNoSuchQueue.
+// An exact URL match wins. When the stored URL used a different host or port
+// (for example loopback listen versus a published address), the account and
+// name from a path-style URL still resolve the same queue.
 func (s *Store) GetQueueByURL(queueURL string) (Queue, error) {
 	row := s.db.QueryRow(
 		`SELECT account_id, queue_name, queue_url, queue_arn, attributes_json, creation_date
 		 FROM sqs_queues WHERE queue_url = ?`,
 		queueURL,
 	)
-	return scanQueue(row)
+	q, err := scanQueue(row)
+	if err == nil || !errors.Is(err, ErrNoSuchQueue) {
+		return q, err
+	}
+	accountID, queueName, ok := pathStyleQueueParts(queueURL)
+	if !ok {
+		return Queue{}, ErrNoSuchQueue
+	}
+	return s.GetQueue(accountID, queueName)
 }
 
 // ListQueues returns queues for an account, optionally filtered by name prefix.

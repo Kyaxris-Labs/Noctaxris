@@ -16,6 +16,8 @@ User Pool and app client CRUD, AdminCreateUser / AdminGetUser / AdminSetUserPass
 | Triggers | `LambdaConfig` lab subset store ARNs (`PreSignUp`, `PostConfirmation`, `PreAuthentication`, `PostAuthentication`, `PreTokenGeneration`, `CustomMessage`, `UserMigration`, `DefineAuthChallenge`, `CreateAuthChallenge`, `VerifyAuthChallengeResponse`) and lab top-level `RoleArn` on Create/Update/Describe; PassRole for `cognito-idp.amazonaws.com` when `RoleArn` is set (`aws:SourceArn` = pool ARN). Sync Invoke on lifecycle events below |
 | JWKS | `GET /cognito-idp/{region}/{userPoolId}/.well-known/jwks.json` (no SigV4) |
 
+`AdminCreateUser` accepts `UserAttributes`, including `custom:*`, and returns them from `AdminGetUser` and `ListUsers` next to the store-assigned `sub`. A caller cannot set `sub`. Empty values, duplicate names, and names outside letters, digits, `:`, `_`, and `-` are `InvalidParameterException`. Deleting the user or the pool drops the stored attributes.
+
 ### Issuer
 
 Stable lab issuer (document for Gateway JWT and AppSync):

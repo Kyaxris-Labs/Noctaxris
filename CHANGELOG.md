@@ -2,7 +2,20 @@
 
 ## Unreleased
 
+## 1.9.1
+
+Patch after 1.9.0: usage plan lookup retries under SQLite lock, and Cognito admin reads surface user attributes. Docker Hub: `kyaxris/noctaxris` (`1.9.1`, `1.9`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+
 - REST usage plan lookup retries `SQLITE_BUSY`, so a concurrent quota check does not fail closed when the database is locked.
+- Cognito `AdminCreateUser` accepts `UserAttributes` (including `custom:*`), and `AdminGetUser` and `ListUsers` return the stored attributes alongside `sub`. Deleted users and pools drop their stored attributes.
+- SSM Run Command can execute on instances without a nested container when `NOCTAXRIS_SSM_LOCAL_EXEC` is on. The script runs as a local `sh -c` process, as the server user, with the invocation timeout. The child environment is only `PATH` and a temporary `HOME`. Stopped instances still never run. Default off keeps the nested-container requirement. With the flag on, `StartInstances` promotes an engine-less instance to `running`.
+- `SendCommand` authorizes both the instance ARN and the document ARN (document checks reuse the instance tag condition keys). An identity Deny on a built-in document stays effective when the caller is allowed on the instance.
+- IAM resource wildcards with more than one `*` no longer hang when a pattern does not match the candidate ARN. A matching Deny still denies.
+- SQS `QueueUrl` lookup accepts a path-style URL whose host or port differs from the URL stored at create time, so a published listen address still reaches the same queue. The account segment must be 12 digits. Authorization still uses the queue owner and queue policy.
+- An EC2 instance profile now surfaces role credentials through IMDS when `iam:PassRole` succeeds. `RunInstances` mints a session for the profile's role, and the metadata sidecar returns it at `/latest/meta-data/iam/security-credentials/<role>`. A profile that does not resolve, or a mint failure, leaves that path at 404. Instances without a profile keep the credentials path at 404.
+- `NOCTAXRIS_EC2_PORT_PUBLISH` (default off) with `NOCTAXRIS_EC2_PORT_PUBLISH_PORTS` publishes selected nested EC2 container ports on the DinD engine. Host publish stays off unless a Compose overlay maps those engine ports.
+- ECR `GetDownloadUrlForLayer` builds its short-lived blob URL for the origin the client used. `NOCTAXRIS_PUBLIC_URL` pins scheme and host when set. Empty follows a non-loopback request Host, and otherwise the listen address. The scheme is `https` when the request is TLS or the pinned URL is `https`.
+- ECR cross-account registry access stays on the repository policy. `DescribeRepositories` with another `registryId` returns only repositories the caller is allowed to see. `GetRepositoryPolicy` reads the policy in the named registry. A presigned blob URL minted for a cross-account caller fetches like a real presigned URL (the token's principal resolves under its own account).
 
 ## 1.9.0
 

@@ -133,6 +133,7 @@ type CognitoUser struct {
 	PoolID     string
 	CreatedAt  int64
 	Enabled    bool
+	Attributes []CognitoUserAttribute
 }
 
 // CognitoAuthResult mirrors AuthenticationResultType lite.
@@ -499,10 +500,19 @@ func checkPassword(hash, password string) bool {
 }
 
 // AdminCreateCognitoUser creates a CONFIRMED user with a permanent password (lab lite).
-func (s *Store) AdminCreateCognitoUser(accountID, poolID, username, password string) (CognitoUser, error) {
+// Optional attributes are stored verified (admin-set attributes do not need email/SMS verify).
+func (s *Store) AdminCreateCognitoUser(accountID, poolID, username, password string, attrs ...CognitoUserAttribute) (CognitoUser, error) {
 	username = strings.TrimSpace(username)
 	if username == "" {
 		return CognitoUser{}, fmt.Errorf("%w: Username required", ErrCognitoBadRequest)
+	}
+	if err := s.EnsureCognitoForgotAttrsSchema(); err != nil {
+		return CognitoUser{}, err
+	}
+	for _, attr := range attrs {
+		if strings.TrimSpace(attr.Name) == "" || attr.Value == "" {
+			return CognitoUser{}, fmt.Errorf("%w: attribute Name and Value required", ErrCognitoBadRequest)
+		}
 	}
 	if _, err := s.DescribeCognitoUserPool(accountID, poolID); err != nil {
 		return CognitoUser{}, err
@@ -542,7 +552,22 @@ func (s *Store) AdminCreateCognitoUser(accountID, poolID, username, password str
 	if err := s.applyCustomMessagePayload(accountID, strings.TrimSpace(poolID), username, "CustomMessage_AdminCreateUser", "{####}", CognitoLabConfirmationCode, cmPayload); err != nil {
 		return CognitoUser{}, err
 	}
-	return CognitoUser{Username: username, Sub: sub, UserStatus: "CONFIRMED", PoolID: poolID, CreatedAt: now, Enabled: true}, nil
+	for _, attr := range attrs {
+		if _, err := s.db.Exec(
+			`INSERT INTO cognito_user_attributes
+			 (account_id, pool_id, username, attr_name, attr_value, verified)
+			 VALUES (?, ?, ?, ?, ?, 1)
+			 ON CONFLICT(account_id, pool_id, username, attr_name) DO UPDATE SET
+			   attr_value = excluded.attr_value,
+			   verified = 1`,
+			accountID, strings.TrimSpace(poolID), username, strings.TrimSpace(attr.Name), attr.Value,
+		); err != nil {
+			return CognitoUser{}, fmt.Errorf("admin create user attrs: %w", err)
+		}
+	}
+	user := CognitoUser{Username: username, Sub: sub, UserStatus: "CONFIRMED", PoolID: poolID, CreatedAt: now, Enabled: true}
+	user.Attributes = append([]CognitoUserAttribute{{Name: "sub", Value: sub}}, attrs...)
+	return user, nil
 }
 
 // SignUpCognitoUser creates an UNCONFIRMED user (ConfirmSignUp sets CONFIRMED).

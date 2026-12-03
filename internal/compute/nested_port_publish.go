@@ -67,6 +67,66 @@ func dataPlaneExposedPorts(containerPort int, kind DataKind) network.PortSet {
 	return network.PortSet{p: struct{}{}}
 }
 
+// EnvEC2PortPublish maps nested EC2 container ports onto the DinD engine host.
+// Off by default. Set this and a matching Compose engine port forward when
+// another container on the engine network must reach a nested instance.
+const EnvEC2PortPublish = "NOCTAXRIS_EC2_PORT_PUBLISH"
+
+// ec2PortPublishEnabled reports whether nested EC2 containers may bind ports on
+// the DinD engine. Default false.
+func ec2PortPublishEnabled() bool {
+	v := strings.TrimSpace(os.Getenv(EnvEC2PortPublish))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// ec2PortPublishPorts parses the comma-separated container ports to publish.
+// Empty or invalid entries are ignored.
+func ec2PortPublishPorts() []int {
+	if !ec2PortPublishEnabled() {
+		return nil
+	}
+	raw := strings.TrimSpace(os.Getenv(EnvEC2PortPublishPorts))
+	if raw == "" {
+		return nil
+	}
+	var out []int
+	for _, part := range strings.Split(raw, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || n <= 0 || n > 65535 {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// EnvEC2PortPublishPorts lists the nested EC2 container ports to publish.
+const EnvEC2PortPublishPorts = "NOCTAXRIS_EC2_PORT_PUBLISH_PORTS"
+
+// applyEC2PortPublish sets PortBindings on an EC2 host config when the opt-in
+// gate is on. HostIP stays empty so the binding lands on the DinD engine eth0,
+// the same shape the data-plane publish uses.
+func applyEC2PortPublish(hc *container.HostConfig) {
+	if hc == nil {
+		return
+	}
+	ports := ec2PortPublishPorts()
+	if len(ports) == 0 {
+		return
+	}
+	bindings := network.PortMap{}
+	for _, port := range ports {
+		p, err := network.ParsePort(strconv.Itoa(port) + "/tcp")
+		if err != nil {
+			continue
+		}
+		bindings[p] = []network.PortBinding{{HostPort: strconv.Itoa(port)}}
+	}
+	if len(bindings) > 0 {
+		hc.PortBindings = bindings
+	}
+}
+
 // applyDataPlanePortPublish sets PortBindings on hc when the opt-in gate is on.
 // HostIP is left empty so the binding is reachable on the DinD engine's eth0
 // (required for Compose to forward noctaxris-engine published ports). Operator

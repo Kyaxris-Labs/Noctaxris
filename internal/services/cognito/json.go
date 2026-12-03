@@ -89,11 +89,22 @@ func AdminCreateUserJSON(u store.CognitoUser) ([]byte, error) {
 			"Username":   u.Username,
 			"UserStatus": u.UserStatus,
 			"Enabled":    u.Enabled,
-			"Attributes": []map[string]string{
-				{"Name": "sub", "Value": u.Sub},
-			},
+			"Attributes": cognitoAttributesJSON(u),
 		},
 	})
+}
+
+// cognitoAttributesJSON renders the stored attribute list (sub first).
+func cognitoAttributesJSON(u store.CognitoUser) []map[string]string {
+	attrs := u.Attributes
+	if len(attrs) == 0 {
+		attrs = []store.CognitoUserAttribute{{Name: "sub", Value: u.Sub}}
+	}
+	out := make([]map[string]string, 0, len(attrs))
+	for _, attr := range attrs {
+		out = append(out, map[string]string{"Name": attr.Name, "Value": attr.Value})
+	}
+	return out
 }
 
 // AdminGetUserJSON builds AdminGetUser response.
@@ -103,9 +114,7 @@ func AdminGetUserJSON(u store.CognitoUser) ([]byte, error) {
 		"UserStatus":     u.UserStatus,
 		"Enabled":        u.Enabled,
 		"UserCreateDate": float64(u.CreatedAt) / 1000.0,
-		"UserAttributes": []map[string]string{
-			{"Name": "sub", "Value": u.Sub},
-		},
+		"UserAttributes": cognitoAttributesJSON(u),
 	})
 }
 
@@ -117,9 +126,7 @@ func ListUsersJSON(users []store.CognitoUser) ([]byte, error) {
 			"Username":   u.Username,
 			"UserStatus": u.UserStatus,
 			"Enabled":    u.Enabled,
-			"Attributes": []map[string]string{
-				{"Name": "sub", "Value": u.Sub},
-			},
+			"Attributes": cognitoAttributesJSON(u),
 		})
 	}
 	return json.Marshal(map[string]any{"Users": items})

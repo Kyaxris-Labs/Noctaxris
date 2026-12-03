@@ -16,7 +16,7 @@ func TestAccessKeyQuotaAndAliasKeyPolicy(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	account := testAccountID
 
-	suite, err := st.SeedStandaloneAccount("route-suite", testSecret)
+	suite, err := st.SeedStandaloneAccount("quota-suite", testSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,45 +24,45 @@ func TestAccessKeyQuotaAndAliasKeyPolicy(t *testing.T) {
 		t.Fatalf("suite account=%s", suite.AccountID)
 	}
 
-	users := []string{"clerk", "scanner-dock", "scanner-floor", "scanner-yard", "bot-labels"}
+	users := []string{"key-admin", "worker-full", "worker-alias", "worker-open", "queue-reader"}
 	for _, name := range users {
 		if _, _, err := st.CreateUser(account, name); err != nil {
 			t.Fatal(err)
 		}
 	}
-	clerkKey, clerkSecret, err := st.CreateUserAccessKey(account, "clerk")
+	adminKey, adminSecret, err := st.CreateUserAccessKey(account, "key-admin")
 	if err != nil {
 		t.Fatal(err)
 	}
-	floorKey, floorSecret, err := st.CreateUserAccessKey(account, "scanner-floor")
+	aliasKey, aliasSecret, err := st.CreateUserAccessKey(account, "worker-alias")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if _, _, err := st.CreateUserAccessKey(account, "scanner-dock"); err != nil {
+		if _, _, err := st.CreateUserAccessKey(account, "worker-full"); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	clerkDoc := `{"Version":"2012-10-17","Statement":[` +
+	adminDoc := `{"Version":"2012-10-17","Statement":[` +
 		`{"Effect":"Allow","Action":["iam:ListUsers","iam:GetUserPolicy","iam:ListUserPolicies"],"Resource":"*"},` +
-		`{"Effect":"Allow","Action":"iam:CreateAccessKey","Resource":"arn:aws:iam::` + account + `:user/scanner-*"},` +
+		`{"Effect":"Allow","Action":"iam:CreateAccessKey","Resource":"arn:aws:iam::` + account + `:user/worker-*"},` +
 		`{"Effect":"Deny","Action":"kms:Decrypt","Resource":"*"}]}`
-	floorDoc := `{"Version":"2012-10-17","Statement":[` +
+	aliasDoc := `{"Version":"2012-10-17","Statement":[` +
 		`{"Effect":"Allow","Action":["kms:ListAliases","kms:GetKeyPolicy","kms:DescribeKey"],"Resource":"*"},` +
-		`{"Effect":"Allow","Action":"kms:PutKeyPolicy","Resource":"*","Condition":{"ForAnyValue:StringLike":{"kms:ResourceAliases":"alias/route-*"}}},` +
+		`{"Effect":"Allow","Action":"kms:PutKeyPolicy","Resource":"*","Condition":{"ForAnyValue:StringLike":{"kms:ResourceAliases":"alias/app-*"}}},` +
 		`{"Effect":"Deny","Action":"kms:Decrypt","Resource":"*"},` +
-		`{"Effect":"Allow","Action":["iam:GetUserPolicy","iam:ListUserPolicies"],"Resource":"arn:aws:iam::` + account + `:user/scanner-floor"}]}`
+		`{"Effect":"Allow","Action":["iam:GetUserPolicy","iam:ListUserPolicies"],"Resource":"arn:aws:iam::` + account + `:user/worker-alias"}]}`
 	denyDoc := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"kms:Decrypt","Resource":"*"}]}`
-	botDoc := `{"Version":"2012-10-17","Statement":[` +
+	readerDoc := `{"Version":"2012-10-17","Statement":[` +
 		`{"Effect":"Allow","Action":"sqs:ReceiveMessage","Resource":"arn:aws:sqs:` + testRegion + `:` + account + `:label-noise"},` +
 		`{"Effect":"Deny","Action":"kms:Decrypt","Resource":"*"}]}`
 	for _, row := range []struct{ user, name, doc string }{
-		{"clerk", "clerk", clerkDoc},
-		{"scanner-floor", "scanner", floorDoc},
-		{"scanner-dock", "deny", denyDoc},
-		{"scanner-yard", "deny", denyDoc},
-		{"bot-labels", "labels", botDoc},
+		{"key-admin", "admin", adminDoc},
+		{"worker-alias", "alias", aliasDoc},
+		{"worker-full", "deny", denyDoc},
+		{"worker-open", "deny", denyDoc},
+		{"queue-reader", "reader", readerDoc},
 	} {
 		arn := "arn:aws:iam::" + account + ":user/" + row.user
 		if err := st.PutInlinePolicy(arn, row.name, row.doc); err != nil {
@@ -79,53 +79,53 @@ func TestAccessKeyQuotaAndAliasKeyPolicy(t *testing.T) {
 		return rec
 	}
 
-	dock := iamPost(clerkKey, clerkSecret, "Action=CreateAccessKey&Version=2010-05-08&UserName=scanner-dock")
-	if dock.Code != http.StatusConflict || !strings.Contains(dock.Body.String(), "LimitExceeded") {
-		t.Fatalf("dock quota status=%d body=%q", dock.Code, dock.Body.String())
+	full := iamPost(adminKey, adminSecret, "Action=CreateAccessKey&Version=2010-05-08&UserName=worker-full")
+	if full.Code != http.StatusConflict || !strings.Contains(full.Body.String(), "LimitExceeded") {
+		t.Fatalf("quota status=%d body=%q", full.Code, full.Body.String())
 	}
-	bot := iamPost(clerkKey, clerkSecret, "Action=CreateAccessKey&Version=2010-05-08&UserName=bot-labels")
-	if bot.Code != http.StatusForbidden {
-		t.Fatalf("bot mint status=%d body=%q", bot.Code, bot.Body.String())
+	reader := iamPost(adminKey, adminSecret, "Action=CreateAccessKey&Version=2010-05-08&UserName=queue-reader")
+	if reader.Code != http.StatusForbidden {
+		t.Fatalf("reader mint status=%d body=%q", reader.Code, reader.Body.String())
 	}
-	floorMint := iamPost(clerkKey, clerkSecret, "Action=CreateAccessKey&Version=2010-05-08&UserName=scanner-floor")
-	if floorMint.Code != http.StatusOK || !strings.Contains(floorMint.Body.String(), "<AccessKeyId>") {
-		t.Fatalf("floor mint status=%d body=%q", floorMint.Code, floorMint.Body.String())
+	aliasMint := iamPost(adminKey, adminSecret, "Action=CreateAccessKey&Version=2010-05-08&UserName=worker-alias")
+	if aliasMint.Code != http.StatusOK || !strings.Contains(aliasMint.Body.String(), "<AccessKeyId>") {
+		t.Fatalf("alias mint status=%d body=%q", aliasMint.Code, aliasMint.Body.String())
 	}
-	yardMint := iamPost(clerkKey, clerkSecret, "Action=CreateAccessKey&Version=2010-05-08&UserName=scanner-yard")
-	if yardMint.Code != http.StatusOK {
-		t.Fatalf("yard mint status=%d body=%q", yardMint.Code, yardMint.Body.String())
+	openMint := iamPost(adminKey, adminSecret, "Action=CreateAccessKey&Version=2010-05-08&UserName=worker-open")
+	if openMint.Code != http.StatusOK {
+		t.Fatalf("open mint status=%d body=%q", openMint.Code, openMint.Body.String())
 	}
 
-	self := iamPost(floorKey, floorSecret, "Action=GetUserPolicy&Version=2010-05-08&UserName=scanner-floor&PolicyName=scanner")
-	if self.Code != http.StatusOK || !strings.Contains(self.Body.String(), "PutKeyPolicy") || !strings.Contains(self.Body.String(), "alias/route-") {
+	self := iamPost(aliasKey, aliasSecret, "Action=GetUserPolicy&Version=2010-05-08&UserName=worker-alias&PolicyName=alias")
+	if self.Code != http.StatusOK || !strings.Contains(self.Body.String(), "PutKeyPolicy") || !strings.Contains(self.Body.String(), "alias/app-") {
 		t.Fatalf("self policy status=%d body=%q", self.Code, self.Body.String())
 	}
 
-	openKey := createAliasedKey(t, handler, "alias/route-floor", now)
-	waitKey := createAliasedKey(t, handler, "alias/route-dock", now)
+	openKey := createAliasedKey(t, handler, "alias/app-open", now)
+	waitKey := createAliasedKey(t, handler, "alias/app-wait", now)
 	otherKey := createAliasedKey(t, handler, "alias/other-box", now)
-	openBlob := encryptTicket(t, handler, openKey, `{"case_number":"CM-18420-OPEN"}`, now)
-	waitBlob := encryptTicket(t, handler, waitKey, `{"case_number":"CM-18420-WAIT"}`, now)
+	openBlob := encryptPlaintext(t, handler, openKey, `{"record":"open"}`, now)
+	waitBlob := encryptPlaintext(t, handler, waitKey, `{"record":"held"}`, now)
 
-	aliases := mustKMSJSONWithCreds(t, handler, "ListAliases", map[string]any{}, floorKey, floorSecret, now)
-	if aliases.Code != http.StatusOK || !strings.Contains(aliases.Body.String(), "alias/route-floor") || !strings.Contains(aliases.Body.String(), "alias/other-box") {
+	aliases := mustKMSJSONWithCreds(t, handler, "ListAliases", map[string]any{}, aliasKey, aliasSecret, now)
+	if aliases.Code != http.StatusOK || !strings.Contains(aliases.Body.String(), "alias/app-open") || !strings.Contains(aliases.Body.String(), "alias/other-box") {
 		t.Fatalf("ListAliases status=%d body=%q", aliases.Code, aliases.Body.String())
 	}
 
 	denied := mustKMSJSONWithCreds(t, handler, "Decrypt", map[string]any{
-		"KeyId":          "alias/route-floor",
+		"KeyId":          "alias/app-open",
 		"CiphertextBlob": openBlob,
-	}, floorKey, floorSecret, now)
+	}, aliasKey, aliasSecret, now)
 	if denied.Code != http.StatusForbidden || !strings.Contains(denied.Body.String(), "AccessDeniedException") {
-		t.Fatalf("floor decrypt status=%d body=%q", denied.Code, denied.Body.String())
+		t.Fatalf("alias decrypt status=%d body=%q", denied.Code, denied.Body.String())
 	}
 
-	otherPut := putSuiteDecrypt(t, handler, otherKey, floorKey, floorSecret, suite.AccountID, now)
+	otherPut := putSuiteDecrypt(t, handler, otherKey, aliasKey, aliasSecret, suite.AccountID, now)
 	if otherPut.Code != http.StatusForbidden {
 		t.Fatalf("unmatched alias PutKeyPolicy status=%d body=%q", otherPut.Code, otherPut.Body.String())
 	}
 	for _, keyID := range []string{openKey, waitKey} {
-		okPut := putSuiteDecrypt(t, handler, keyID, floorKey, floorSecret, suite.AccountID, now)
+		okPut := putSuiteDecrypt(t, handler, keyID, aliasKey, aliasSecret, suite.AccountID, now)
 		if okPut.Code != http.StatusOK {
 			t.Fatalf("PutKeyPolicy %s status=%d body=%q", keyID, okPut.Code, okPut.Body.String())
 		}
@@ -133,24 +133,24 @@ func TestAccessKeyQuotaAndAliasKeyPolicy(t *testing.T) {
 
 	stillDenied := mustKMSJSONWithCreds(t, handler, "Decrypt", map[string]any{
 		"CiphertextBlob": openBlob,
-	}, floorKey, floorSecret, now)
+	}, aliasKey, aliasSecret, now)
 	if stillDenied.Code != http.StatusForbidden || !strings.Contains(stillDenied.Body.String(), "AccessDeniedException") {
-		t.Fatalf("floor decrypt after grant status=%d body=%q", stillDenied.Code, stillDenied.Body.String())
+		t.Fatalf("alias decrypt after grant status=%d body=%q", stillDenied.Code, stillDenied.Body.String())
 	}
-	clerkDenied := mustKMSJSONWithCreds(t, handler, "Decrypt", map[string]any{
+	adminDenied := mustKMSJSONWithCreds(t, handler, "Decrypt", map[string]any{
 		"CiphertextBlob": openBlob,
-	}, clerkKey, clerkSecret, now)
-	if clerkDenied.Code != http.StatusForbidden || !strings.Contains(clerkDenied.Body.String(), "AccessDeniedException") {
-		t.Fatalf("clerk decrypt status=%d body=%q", clerkDenied.Code, clerkDenied.Body.String())
+	}, adminKey, adminSecret, now)
+	if adminDenied.Code != http.StatusForbidden || !strings.Contains(adminDenied.Body.String(), "AccessDeniedException") {
+		t.Fatalf("admin decrypt status=%d body=%q", adminDenied.Code, adminDenied.Body.String())
 	}
 
 	opened := decryptPlain(t, handler, suite.AccessKeyID, suite.SecretAccessKey, map[string]any{"CiphertextBlob": openBlob}, now)
-	if opened.plain != `{"case_number":"CM-18420-OPEN"}` || !strings.Contains(opened.keyID, openKey) {
-		t.Fatalf("open ticket plain=%q key=%q", opened.plain, opened.keyID)
+	if opened.plain != `{"record":"open"}` || !strings.Contains(opened.keyID, openKey) {
+		t.Fatalf("open record plain=%q key=%q", opened.plain, opened.keyID)
 	}
 	waiting := decryptPlain(t, handler, suite.AccessKeyID, suite.SecretAccessKey, map[string]any{"CiphertextBlob": waitBlob}, now)
-	if waiting.plain != `{"case_number":"CM-18420-WAIT"}` || !strings.Contains(waiting.keyID, waitKey) {
-		t.Fatalf("waiting ticket plain=%q key=%q", waiting.plain, waiting.keyID)
+	if waiting.plain != `{"record":"held"}` || !strings.Contains(waiting.keyID, waitKey) {
+		t.Fatalf("held record plain=%q key=%q", waiting.plain, waiting.keyID)
 	}
 	wrong := mustKMSJSONWithCreds(t, handler, "Decrypt", map[string]any{
 		"KeyId":          waitKey,
@@ -186,7 +186,7 @@ func createAliasedKey(t *testing.T, handler http.Handler, alias string, now time
 	return keyID
 }
 
-func encryptTicket(t *testing.T, handler http.Handler, keyID, plain string, now time.Time) string {
+func encryptPlaintext(t *testing.T, handler http.Handler, keyID, plain string, now time.Time) string {
 	t.Helper()
 	rec := mustKMSJSON(t, handler, "Encrypt", map[string]any{
 		"KeyId":     keyID,

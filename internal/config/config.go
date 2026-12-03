@@ -111,6 +111,14 @@ type Config struct {
 	// LabStandalone enables POST /_noctaxris/lab/accounts:seedStandalone
 	// (NOCTAXRIS_LAB_STANDALONE=1). Default false: the path is not registered.
 	LabStandalone bool
+	// SSMLocalExec runs Run Command scripts as local processes when an
+	// instance has no nested container (NOCTAXRIS_SSM_LOCAL_EXEC=1). Default
+	// false keeps the nested-container requirement and the failure closed.
+	SSMLocalExec bool
+	// PublicURL pins the scheme and host advertised in short-lived blob URLs
+	// (NOCTAXRIS_PUBLIC_URL, for example http://lab.local:4566). Empty follows
+	// the request Host, falling back to the listen address.
+	PublicURL string
 	// CognitoInsecureCodes restores fixed confirmation code 123456 and
 	// any-non-empty ConfirmSignUp (NOCTAXRIS_COGNITO_INSECURE_CODES=1).
 	// Default false: high-entropy single-use codes with expiry.
@@ -150,6 +158,8 @@ func LoadFromEnv() (Config, error) {
 		LambdaEndpointURL:   getenv("NOCTAXRIS_LAMBDA_ENDPOINT_URL", ""),
 		SAMLIdPMetadataPath: getenv("NOCTAXRIS_SAML_IDP_METADATA", ""),
 		SAMLIdPName:         getenv("NOCTAXRIS_SAML_IDP_NAME", "default"),
+		SSMLocalExec:        envTruthy("NOCTAXRIS_SSM_LOCAL_EXEC"),
+		PublicURL:           strings.TrimSpace(getenv("NOCTAXRIS_PUBLIC_URL", "")),
 		OIDCIssuerEnable:    envTruthy("NOCTAXRIS_OIDC_ISSUER_ENABLE"),
 		OIDCIssuerURL:       getenv("NOCTAXRIS_OIDC_ISSUER_URL", ""),
 		OIDCClientID:        getenv("NOCTAXRIS_OIDC_CLIENT_ID", ""),
