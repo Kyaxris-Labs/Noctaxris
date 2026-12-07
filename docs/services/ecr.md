@@ -19,6 +19,8 @@ Repository URI for docker login and push: `127.0.0.1:4566/ACCOUNT/REPOSITORY` (a
 
 `BatchGetImage` returns `imageManifest` as the stored manifest document. `imageDigest` and `imageTag` stay on `imageId`. An `imageTag` that points at an index returns the index document. An `imageDigest` of a platform manifest returns that document.
 
+An action signed for `ecr` stays an `ecr` action, including a Query `Action` whose short name another service also uses. An unknown `ecr` action is not implemented, and it is not answered by that other service.
+
 `GetDownloadUrlForLayer` returns `downloadUrl` for a blob uploaded to that repository at `<origin>/v2/<account>/<repository>/blobs/<digest>?token=<registry token>`. `NOCTAXRIS_PUBLIC_URL` pins the origin. Empty uses a non-loopback request Host, otherwise the listen address. The scheme is `https` when the pinned URL is `https` or the API request is TLS. The token is issued with `IssueAuthorizationToken` and expires after 15 minutes. Blob GET and HEAD accept that query token. Other registry methods do not. Blobs share one content-addressed directory, and a repository can serve a digest only after that repository uploaded it. A missing digest, or a digest uploaded to another repository, is `LayersNotFoundException` and does not include a URL. Registry blob GET and HEAD for that case are `BLOB_UNKNOWN`. A manifest that names another repository's digest is rejected (`LayersNotFoundException` on `PutImage`, `BLOB_UNKNOWN` on registry manifest PUT) and does not grant the bytes. A digest that has no blob yet can still be named in a stored manifest; downloading it stays `LayersNotFoundException`. Deleting a repository drops its blob associations.
 
 ### Authz notes

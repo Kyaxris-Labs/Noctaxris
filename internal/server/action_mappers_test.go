@@ -2121,6 +2121,9 @@ func TestActionMapperCoverage(t *testing.T) {
 		// some mappers prefix; just ensure call succeeds
 		_ = got
 	}
+	if got := ecrAction("DescribeImages"); got != "ecr:DescribeImages" {
+		t.Fatalf("ecrAction(DescribeImages)=%q", got)
+	}
 	{
 		got := ecrAction("CreateRepository")
 		if got == "" {
@@ -6658,4 +6661,3 @@ func TestActionMapperCoverage(t *testing.T) {
 func TestUnauthActionHelpers(t *testing.T) {
 	t.Parallel()
 }
-

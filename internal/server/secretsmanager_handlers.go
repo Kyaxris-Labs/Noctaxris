@@ -118,6 +118,21 @@ func (s *Server) secretsRegion(verified *authn.Verified) string {
 	return store.DefaultSecretsRegion
 }
 
+// secretsNameARN is the ARN used to decide whether a missing secret may be
+// reported as not found. A name is expanded without the random suffix so a
+// policy on that name, or a wildcard that matches the name, can allow the
+// not-found response. An ARN is used as given. An existing secret is authorized
+// separately against its stored ARN and resource policy.
+func (s *Server) secretsNameARN(verified *authn.Verified, secretID string) string {
+	secretID = strings.TrimSpace(secretID)
+	if secretID == "" || strings.HasPrefix(secretID, "arn:") {
+		return secretID
+	}
+	accountID := verified.AccountID
+	return fmt.Sprintf("arn:aws:secretsmanager:%s:%s:secret:%s",
+		s.secretsRegion(verified), accountID, secretID)
+}
+
 func (s *Server) authorizeSecretsManager(verified *authn.Verified, action, resource, resourcePolicy string) bool {
 	resourceAccountID := resourceAccountIDFromARN(resource)
 	if resourceAccountID == "" {
@@ -198,6 +213,17 @@ func (s *Server) secretMetaOrErr(
 		accountID = owner
 	}
 	return sec, accountID, true
+}
+
+// lookupSecret loads a secret without writing a response. Callers choose the
+// single error after authorization, so a missing secret is not reported and
+// then overwritten.
+func (s *Server) lookupSecret(verified *authn.Verified, secretID string) (store.Secret, error) {
+	accountID := verified.AccountID
+	if acct := resourceAccountIDFromARN(secretID); acct != "" {
+		accountID = acct
+	}
+	return s.store.DescribeSecret(accountID, secretID)
 }
 
 func secretsSecretID(params map[string]any) string {
@@ -892,11 +918,33 @@ func (s *Server) secretsDescribeSecret(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, _, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
-	if !ok {
+	if strings.TrimSpace(secretID) == "" {
+		s.writeSecretsError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
+			"SecretId is required.", readOnly, eventID, verified)
 		return
 	}
-	if !s.authorizeSecretsManager(verified, catalog.ActionSecretsDescribeSecret, meta.ARN, meta.ResourcePolicy) {
+	// Authorize before reporting whether a secret exists, and write one error.
+	// A missing secret uses the name ARN. An existing secret always uses the
+	// stored ARN and its resource policy, so an identity Allow cannot skip a Deny.
+	meta, err := s.lookupSecret(verified, secretID)
+	if errors.Is(err, store.ErrSecretNotFound) {
+		if !s.authorizeSecretsManager(
+			verified, catalog.ActionSecretsDescribeSecret, s.secretsNameARN(verified, secretID), "") {
+			s.writeSecretsError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+				"User is not authorized to perform secretsmanager:DescribeSecret.", readOnly, eventID, verified)
+			return
+		}
+		s.writeSecretsError(w, r, body, requestID, http.StatusBadRequest, "ResourceNotFoundException",
+			"Secrets Manager can't find the specified secret.", readOnly, eventID, verified)
+		return
+	}
+	if err != nil {
+		s.writeSecretsError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to load secret.", readOnly, eventID, verified)
+		return
+	}
+	if !s.authorizeSecretsManager(
+		verified, catalog.ActionSecretsDescribeSecret, meta.ARN, meta.ResourcePolicy) {
 		s.writeSecretsError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
 			"User is not authorized to perform secretsmanager:DescribeSecret.", readOnly, eventID, verified)
 		return

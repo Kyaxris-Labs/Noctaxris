@@ -70,10 +70,13 @@ const (
 
 // Users
 const (
-	ActionIAMCreateUser = "iam:CreateUser"
-	ActionIAMGetUser    = "iam:GetUser"
-	ActionIAMListUsers  = "iam:ListUsers"
-	ActionIAMDeleteUser = "iam:DeleteUser"
+	ActionIAMCreateUser   = "iam:CreateUser"
+	ActionIAMGetUser      = "iam:GetUser"
+	ActionIAMListUsers    = "iam:ListUsers"
+	ActionIAMDeleteUser   = "iam:DeleteUser"
+	ActionIAMTagUser      = "iam:TagUser"
+	ActionIAMUntagUser    = "iam:UntagUser"
+	ActionIAMListUserTags = "iam:ListUserTags"
 )
 
 // Access keys

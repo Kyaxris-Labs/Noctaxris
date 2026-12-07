@@ -8,7 +8,7 @@ Lab IAM control plane for users, roles, managed and inline policies, access keys
 
 | Area | Actions |
 |------|---------|
-| Users | `CreateUser`, `GetUser`, `ListUsers`, `DeleteUser` |
+| Users | `CreateUser`, `GetUser`, `ListUsers`, `DeleteUser`, `TagUser`, `UntagUser`, `ListUserTags` |
 | Access keys | `CreateAccessKey`, `DeleteAccessKey`, `ListAccessKeys`, `UpdateAccessKey`, `GetAccessKeyLastUsed` (AKIA* last-used service/region/time; updated on successful SigV4 calls). Long-lived ids are 20-character uppercase hex (`AKIA` + 16). Temporary STS ids use the same mint with prefix `ASIA`. |
 | Account summary | `GetAccountSummary` (Query `SummaryMap` with live entity counts and lab quotas) |
 | Credential report | `GenerateCredentialReport` (lab CSV, state COMPLETE), `GetCredentialReport` (fail closed until Generate) |
@@ -24,6 +24,8 @@ Lab IAM control plane for users, roles, managed and inline policies, access keys
 | OIDC IdP | `CreateOpenIDConnectProvider`, `DeleteOpenIDConnectProvider`, `ListOpenIDConnectProviders`, `GetOpenIDConnectProvider` |
 | SAML IdP | `CreateSAMLProvider`, `DeleteSAMLProvider`, `ListSAMLProviders`, `GetSAMLProvider` |
 | Virtual MFA | `CreateVirtualMFADevice`, `EnableMFADevice`, `ListMFADevices`, `DeactivateMFADevice` |
+
+`TagUser`, `UntagUser`, and `ListUserTags` authorize against the user ARN. A user holds at most 50 tags. Keys are at most 128 characters, values at most 256, and a key that starts with `aws:` is rejected. `GetUser` does not return tags. Removing a key that is not present succeeds.
 
 Group-attached and inline policies feed identity documents for authorization. Access-key secrets are sealed at rest. CreateAccessKey allows two keys per IAM user. Active and Inactive both count. A third key returns HTTP 409 `LimitExceeded` and is not stored. DeleteAccessKey frees a slot. Account root keys are outside this quota.
 

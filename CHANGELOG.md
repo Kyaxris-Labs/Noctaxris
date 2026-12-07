@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 1.9.4
+
+Patch after 1.9.3. Docker Hub: `kyaxris/noctaxris` (`1.9.4`, `1.9`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+
+- A request signed for ECR stays on ECR. An unknown ECR action, including a Query short name that another service also uses, is not implemented and is not answered by that other service.
+- `DescribeSecret` authorizes before it reports whether a secret exists, and the response is one error. A caller who is not allowed receives `AccessDeniedException`. A caller who is allowed receives `ResourceNotFoundException` when the secret is missing. An existing secret is authorized on its stored ARN and resource policy, so an identity Allow does not skip a Deny.
+- `TagUser`, `UntagUser`, and `ListUserTags` authorize against the user ARN. A user holds at most 50 tags. A key that starts with `aws:` is rejected.
+- A short action signed for a service this server does not model is `NotImplemented`. A short action on a modelled service that does not own that action stays `SignatureDoesNotMatch`.
+
 ## 1.9.3
 
 Patch after 1.9.2. Docker Hub: `kyaxris/noctaxris` (`1.9.3`, `1.9`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).

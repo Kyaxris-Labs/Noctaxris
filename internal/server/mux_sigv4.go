@@ -285,10 +285,39 @@ func (s *Server) rejectSigV4ServiceMismatch(
 		return false
 	}
 	want := expectedSigV4Service(action)
+	if want == "unknown" && !sigv4ServiceOwnsShortName(verified.Service) {
+		// The action matches no modelled service, so blaming the credential scope
+		// would be misleading. Report the gap plainly.
+		s.writeAWSError(w, requestID, http.StatusNotImplemented, "NotImplemented",
+			"This API action is not implemented in Noctaxris.",
+			readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+		return true
+	}
 	msg := fmt.Sprintf("Credential should be scoped to correct service: '%s'", want)
 	s.writeAWSError(w, requestID, http.StatusForbidden, authn.CodeSignatureDoesNotMatch, msg,
 		readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
 	return true
+}
+
+// sigv4ServiceOwnsShortName reports whether the SigV4 service the caller signed
+// with is one this server models. An unmapped action on a modelled service stays
+// a credential-scope error. An unmapped action signed for a service this server
+// does not model is reported as not implemented.
+func sigv4ServiceOwnsShortName(service string) bool {
+	svc := strings.ToLower(strings.TrimSpace(service))
+	if svc == "" {
+		return false
+	}
+	// Modelled services either prefix an unknown short name or claim a known
+	// one. The default branch of mapQueryShortAction returns the short name
+	// unchanged, which is how an unmodelled service is recognized.
+	if strings.Contains(mapQueryShortAction(svc, "NoSuchProbeXYZ"), ":") {
+		return true
+	}
+	if strings.Contains(mapQueryShortAction(svc, "GetUser"), ":") {
+		return true
+	}
+	return strings.Contains(mapQueryShortAction(svc, "ListBuckets"), ":")
 }
 
 func querySharedShortNameAllows(verifiedService, action string) bool {

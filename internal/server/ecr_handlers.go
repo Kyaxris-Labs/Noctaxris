@@ -156,7 +156,10 @@ func ecrAction(action string) string {
 	case "UntagResource":
 		return catalog.ActionECRUntagResource
 	default:
-		return action
+		// This mapper only runs for a request signed as ecr. An unknown short
+		// name stays an ecr action so another service that uses the same short
+		// name cannot answer it.
+		return "ecr:" + action
 	}
 }
 

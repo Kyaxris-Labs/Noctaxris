@@ -7,6 +7,16 @@ import (
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/authn"
 )
 
+func TestSigV4ServiceOwnsShortName(t *testing.T) {
+	t.Parallel()
+	if !sigv4ServiceOwnsShortName("ec2") || !sigv4ServiceOwnsShortName("s3") || !sigv4ServiceOwnsShortName("iam") {
+		t.Fatal("modelled services must keep unmapped actions as a scope mismatch")
+	}
+	if sigv4ServiceOwnsShortName("not-a-service") || sigv4ServiceOwnsShortName("") {
+		t.Fatal("an unmodelled service must not be treated as a scope mismatch")
+	}
+}
+
 func TestSigV4ServiceMatchesAction(t *testing.T) {
 	t.Parallel()
 	if !sigv4ServiceMatchesAction("dynamodb", "dynamodb:GetItem") {

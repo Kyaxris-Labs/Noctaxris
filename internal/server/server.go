@@ -798,6 +798,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A request signed as ecr stays on ecr. The action switch matches short names
+	// such as DescribeImages, which would otherwise run a different service.
+	if verified != nil && (strings.EqualFold(verified.Service, "ecr") || strings.HasPrefix(action, "ecr:")) {
+		s.handleECR(w, r, body, requestID, eventID, action, verified, readOnly)
+		return
+	}
+
 	switch action {
 	case catalog.ActionSTSGetCallerIdentity, "GetCallerIdentity":
 		s.handleGetCallerIdentity(w, r, requestID, eventID, verified)
@@ -856,6 +863,9 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		catalog.ActionIAMGetUserPolicy, "GetUserPolicy",
 		catalog.ActionIAMDeleteUserPolicy, "DeleteUserPolicy",
 		catalog.ActionIAMListUserPolicies, "ListUserPolicies",
+		catalog.ActionIAMTagUser, "TagUser",
+		catalog.ActionIAMUntagUser, "UntagUser",
+		catalog.ActionIAMListUserTags, "ListUserTags",
 		catalog.ActionIAMPutRolePolicy, "PutRolePolicy",
 		catalog.ActionIAMGetRolePolicy, "GetRolePolicy",
 		catalog.ActionIAMDeleteRolePolicy, "DeleteRolePolicy",
@@ -2437,6 +2447,12 @@ func normalizeAction(action string) string {
 		return catalog.ActionIAMDeleteUserPolicy
 	case "ListUserPolicies":
 		return catalog.ActionIAMListUserPolicies
+	case "TagUser":
+		return catalog.ActionIAMTagUser
+	case "UntagUser":
+		return catalog.ActionIAMUntagUser
+	case "ListUserTags":
+		return catalog.ActionIAMListUserTags
 	case "PutRolePolicy":
 		return catalog.ActionIAMPutRolePolicy
 	case "GetRolePolicy":

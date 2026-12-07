@@ -649,6 +649,73 @@ func (s *Server) handleIAM(
 			return
 		}
 		payload, err = iam.UpdateAssumeRolePolicyXML(requestID)
+	case catalog.ActionIAMTagUser, "TagUser":
+		user, ok := s.iamRequireUser(w, r, params, requestID, eventID, accountID, verified, readOnly)
+		if !ok {
+			return
+		}
+		tags, tagErr := iamTagsFromQuery(params)
+		if tagErr != nil {
+			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
+				tagErr.Error(), readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+			return
+		}
+		existing, listErr := s.store.ListResourceTags(accountID, user.ARN)
+		if listErr != nil {
+			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
+				"Unable to list user tags.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+			return
+		}
+		merged := make(map[string]struct{}, len(existing)+len(tags))
+		for _, tag := range existing {
+			merged[tag.Key] = struct{}{}
+		}
+		for key := range tags {
+			merged[key] = struct{}{}
+		}
+		if len(merged) > iamMaxUserTags {
+			s.writeAWSError(w, requestID, http.StatusConflict, "LimitExceeded",
+				"Maximum number of tags per user exceeded.", readOnly, r, eventID,
+				verified.AccessKeyID, verified.AccountID, true)
+			return
+		}
+		failed, tagStoreErr := s.store.TagResources(accountID, []string{user.ARN}, tags)
+		if tagStoreErr != nil || len(failed) > 0 {
+			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
+				"Unable to tag user.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+			return
+		}
+		payload, err = iam.TagUserXML(requestID)
+	case catalog.ActionIAMUntagUser, "UntagUser":
+		user, ok := s.iamRequireUser(w, r, params, requestID, eventID, accountID, verified, readOnly)
+		if !ok {
+			return
+		}
+		keys, keyErr := iamTagKeysFromQuery(params)
+		if keyErr != nil {
+			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
+				keyErr.Error(), readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+			return
+		}
+		failed, untagErr := s.store.UntagResources(accountID, []string{user.ARN}, keys)
+		if untagErr != nil || len(failed) > 0 {
+			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
+				"Unable to untag user.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+			return
+		}
+		payload, err = iam.UntagUserXML(requestID)
+	case catalog.ActionIAMListUserTags, "ListUserTags":
+		user, ok := s.iamRequireUser(w, r, params, requestID, eventID, accountID, verified, readOnly)
+		if !ok {
+			return
+		}
+		tags, listErr := s.store.ListResourceTags(accountID, user.ARN)
+		if listErr != nil {
+			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
+				"Unable to list user tags.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+			return
+		}
+		payload, err = iam.ListUserTagsXML(tags, requestID)
 	default:
 		identityPayload, identityHandled, identityErr := s.handleIAMIdentity(w, r, params, requestID, eventID, action, accountID, verified.AccessKeyID, readOnly)
 		if identityErr != nil {
@@ -728,6 +795,9 @@ func (s *Server) iamRequestResource(accountID, action string, params map[string]
 		catalog.ActionIAMGetUserPolicy, "GetUserPolicy",
 		catalog.ActionIAMDeleteUserPolicy, "DeleteUserPolicy",
 		catalog.ActionIAMListUserPolicies, "ListUserPolicies",
+		catalog.ActionIAMTagUser, "TagUser",
+		catalog.ActionIAMUntagUser, "UntagUser",
+		catalog.ActionIAMListUserTags, "ListUserTags",
 		catalog.ActionIAMPutUserPermissionsBoundary, "PutUserPermissionsBoundary",
 		catalog.ActionIAMGetUserPermissionsBoundary, "GetUserPermissionsBoundary",
 		catalog.ActionIAMDeleteUserPermissionsBoundary, "DeleteUserPermissionsBoundary",
@@ -852,6 +922,99 @@ func (s *Server) iamRequestResource(accountID, action string, params map[string]
 
 // accessKeyUserNameMismatch reports whether optional request UserName disagrees
 // with the access-key owner. Empty UserName is ignored.
+const (
+	iamMaxUserTags    = 50
+	iamMaxTagKeyLen   = 128
+	iamMaxTagValueLen = 256
+)
+
+func (s *Server) iamRequireUser(
+	w http.ResponseWriter,
+	r *http.Request,
+	params map[string]string,
+	requestID, eventID, accountID string,
+	verified *authn.Verified,
+	readOnly bool,
+) (store.User, bool) {
+	userName := strings.TrimSpace(params["UserName"])
+	if userName == "" {
+		s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
+			"UserName is required.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+		return store.User{}, false
+	}
+	user, err := s.store.GetUser(accountID, userName)
+	if err != nil {
+		s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
+			"User not found.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+		return store.User{}, false
+	}
+	return user, true
+}
+
+func iamTagsFromQuery(params map[string]string) (map[string]string, error) {
+	tags := map[string]string{}
+	for key, value := range params {
+		if !strings.HasPrefix(key, "Tags.member.") || !strings.HasSuffix(key, ".Key") {
+			continue
+		}
+		mid := strings.TrimSuffix(strings.TrimPrefix(key, "Tags.member."), ".Key")
+		n, convErr := strconv.Atoi(mid)
+		if convErr != nil || n < 1 {
+			return nil, errors.New("tag member index is invalid")
+		}
+		tagKey := strings.TrimSpace(value)
+		if tagKey == "" {
+			return nil, errors.New("tag key is required")
+		}
+		if len(tagKey) > iamMaxTagKeyLen {
+			return nil, errors.New("tag key is too long")
+		}
+		tagValue := params["Tags.member."+mid+".Value"]
+		if len(tagValue) > iamMaxTagValueLen {
+			return nil, errors.New("tag value is too long")
+		}
+		if strings.HasPrefix(strings.ToLower(tagKey), "aws:") {
+			return nil, errors.New("tag keys starting with aws: are reserved")
+		}
+		if _, exists := tags[tagKey]; exists {
+			return nil, errors.New("duplicate tag key")
+		}
+		tags[tagKey] = tagValue
+	}
+	if len(tags) == 0 {
+		return nil, errors.New("at least one tag is required")
+	}
+	return tags, nil
+}
+
+func iamTagKeysFromQuery(params map[string]string) ([]string, error) {
+	keys := make([]string, 0)
+	seen := map[string]struct{}{}
+	for key, value := range params {
+		if !strings.HasPrefix(key, "TagKeys.member.") {
+			continue
+		}
+		mid := strings.TrimPrefix(key, "TagKeys.member.")
+		n, convErr := strconv.Atoi(mid)
+		if convErr != nil || n < 1 || strings.Contains(mid, ".") {
+			return nil, errors.New("tag key member index is invalid")
+		}
+		tagKey := strings.TrimSpace(value)
+		if tagKey == "" {
+			return nil, errors.New("tag key is required")
+		}
+		if _, exists := seen[tagKey]; exists {
+			return nil, errors.New("duplicate tag key")
+		}
+		seen[tagKey] = struct{}{}
+		keys = append(keys, tagKey)
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("at least one tag key is required")
+	}
+	return keys, nil
+}
+
 func accessKeyUserNameMismatch(requestedUserName string, ak store.AccessKey) bool {
 	requestedUserName = strings.TrimSpace(requestedUserName)
 	if requestedUserName == "" {

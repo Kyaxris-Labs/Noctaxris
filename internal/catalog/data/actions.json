@@ -129,6 +129,18 @@
       "value": "iam:DeleteUser"
     },
     {
+      "name": "ActionIAMTagUser",
+      "value": "iam:TagUser"
+    },
+    {
+      "name": "ActionIAMUntagUser",
+      "value": "iam:UntagUser"
+    },
+    {
+      "name": "ActionIAMListUserTags",
+      "value": "iam:ListUserTags"
+    },
+    {
       "name": "ActionIAMCreateAccessKey",
       "value": "iam:CreateAccessKey"
     },
@@ -4542,6 +4554,7 @@
     "iam:ListRoles",
     "iam:ListSAMLProviders",
     "iam:ListUserPolicies",
+    "iam:ListUserTags",
     "iam:ListUsers",
     "iam:PutGroupPolicy",
     "iam:PutRolePermissionsBoundary",
@@ -4551,6 +4564,8 @@
     "iam:RemoveRoleFromInstanceProfile",
     "iam:RemoveUserFromGroup",
     "iam:SetDefaultPolicyVersion",
+    "iam:TagUser",
+    "iam:UntagUser",
     "iam:UpdateAccessKey",
     "iam:UpdateAssumeRolePolicy",
     "iot-data:DeleteThingShadow",
@@ -4993,7 +5008,7 @@
     "wafv2:UpdateIPSet",
     "wafv2:UpdateWebACL"
   ],
-  "count": 998,
+  "count": 1001,
   "source": "Action* constants in actions.go",
-  "generated": "2026-12-02T15:13:26.052099+00:00"
+  "generated": "2026-12-07T08:02:22.608548+00:00"
 }

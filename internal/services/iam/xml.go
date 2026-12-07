@@ -720,3 +720,50 @@ type updateAssumeRolePolicyResponse struct {
 func UpdateAssumeRolePolicyXML(requestID string) ([]byte, error) {
 	return marshalResponse(updateAssumeRolePolicyResponse{XMLNS: iamXMLNS, ResponseMetadata: responseMetadata{RequestId: requestID}})
 }
+
+type iamTagXML struct {
+	Key   string `xml:"Key"`
+	Value string `xml:"Value"`
+}
+
+type tagUserResponse struct {
+	XMLName          xml.Name         `xml:"TagUserResponse"`
+	XMLNS            string           `xml:"xmlns,attr"`
+	ResponseMetadata responseMetadata `xml:"ResponseMetadata"`
+}
+
+// TagUserXML builds TagUser response XML.
+func TagUserXML(requestID string) ([]byte, error) {
+	return marshalResponse(tagUserResponse{XMLNS: iamXMLNS, ResponseMetadata: responseMetadata{RequestId: requestID}})
+}
+
+type untagUserResponse struct {
+	XMLName          xml.Name         `xml:"UntagUserResponse"`
+	XMLNS            string           `xml:"xmlns,attr"`
+	ResponseMetadata responseMetadata `xml:"ResponseMetadata"`
+}
+
+// UntagUserXML builds UntagUser response XML.
+func UntagUserXML(requestID string) ([]byte, error) {
+	return marshalResponse(untagUserResponse{XMLNS: iamXMLNS, ResponseMetadata: responseMetadata{RequestId: requestID}})
+}
+
+type listUserTagsResponse struct {
+	XMLName            xml.Name `xml:"ListUserTagsResponse"`
+	XMLNS              string   `xml:"xmlns,attr"`
+	ListUserTagsResult struct {
+		Tags        []iamTagXML `xml:"Tags>member"`
+		IsTruncated bool        `xml:"IsTruncated"`
+	} `xml:"ListUserTagsResult"`
+	ResponseMetadata responseMetadata `xml:"ResponseMetadata"`
+}
+
+// ListUserTagsXML builds ListUserTags response XML.
+func ListUserTagsXML(tags []store.ResourceTag, requestID string) ([]byte, error) {
+	resp := listUserTagsResponse{XMLNS: iamXMLNS}
+	for _, tag := range tags {
+		resp.ListUserTagsResult.Tags = append(resp.ListUserTagsResult.Tags, iamTagXML{Key: tag.Key, Value: tag.Value})
+	}
+	resp.ResponseMetadata.RequestId = requestID
+	return marshalResponse(resp)
+}
