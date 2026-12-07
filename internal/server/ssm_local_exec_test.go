@@ -106,6 +106,9 @@ func TestSSMSendCommandLocalExecStillRejectsStoppedInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 	instanceID := list[0].InstanceID
+	if err := st.SetEC2InstanceState(testAccountID, testRegion, instanceID, store.EC2StateStopped); err != nil {
+		t.Fatal(err)
+	}
 
 	sendRec := mustSSMJSON(t, handler, "SendCommand", map[string]any{
 		"DocumentName":   "AWS-RunShellScript",
@@ -118,27 +121,58 @@ func TestSSMSendCommandLocalExecStillRejectsStoppedInstance(t *testing.T) {
 	if sendRec.Code != http.StatusOK {
 		t.Fatalf("SendCommand status=%d body=%q", sendRec.Code, sendRec.Body.String())
 	}
-	var sendOut map[string]any
-	if err := json.Unmarshal(sendRec.Body.Bytes(), &sendOut); err != nil {
+	inv := waitSSMInvocation(t, handler, ssmCommandID(t, sendRec.Body.Bytes()), instanceID, testAccessKey, testSecret, now)
+	status, _ := inv["Status"].(string)
+	if status != store.SSMCommandStatusCancelled {
+		t.Fatalf("stopped instance Status=%v body=%v", status, inv)
+	}
+	stdout, _ := inv["StandardOutputContent"].(string)
+	if strings.Contains(stdout, "nope") {
+		t.Fatalf("stopped instance ran the script: %q", stdout)
+	}
+	detail, _ := inv["StatusDetails"].(string)
+	if !strings.Contains(detail, "stopped") {
+		t.Fatalf("detail=%q body=%v", detail, inv)
+	}
+}
+
+func TestSSMSendCommandLocalExecRejectsPendingInstance(t *testing.T) {
+	srv, st, _ := newTestServerStoreWith(t, func(cfg *config.Config) {
+		cfg.SSMLocalExec = true
+	})
+	handler := srv.Handler()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	list, err := st.RunInstances(testAccountID, testRegion, store.RunInstancesInput{
+		ImageID: "ami-alpine", MinCount: 1, MaxCount: 1,
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	cmdObj, _ := sendOut["Command"].(map[string]any)
-	commandID, _ := cmdObj["CommandId"].(string)
-	if commandID == "" {
-		t.Fatalf("missing CommandId")
-	}
-	getRec := mustSSMJSON(t, handler, "GetCommandInvocation", map[string]any{
-		"CommandId":  commandID,
-		"InstanceId": instanceID,
+	instanceID := list[0].InstanceID
+
+	sendRec := mustSSMJSON(t, handler, "SendCommand", map[string]any{
+		"DocumentName":   "AWS-RunShellScript",
+		"InstanceIds":    []string{instanceID},
+		"TimeoutSeconds": 30,
+		"Parameters": map[string]any{
+			"commands": []string{"echo nope"},
+		},
 	}, now)
-	if getRec.Code != http.StatusOK {
-		t.Fatalf("GetCommandInvocation status=%d body=%q", getRec.Code, getRec.Body.String())
+	if sendRec.Code != http.StatusOK {
+		t.Fatalf("SendCommand status=%d body=%q", sendRec.Code, sendRec.Body.String())
 	}
-	var invOut map[string]any
-	if err := json.Unmarshal(getRec.Body.Bytes(), &invOut); err != nil {
-		t.Fatal(err)
+	inv := waitSSMInvocation(t, handler, ssmCommandID(t, sendRec.Body.Bytes()), instanceID, testAccessKey, testSecret, now)
+	status, _ := inv["Status"].(string)
+	if status != store.SSMCommandStatusFailed {
+		t.Fatalf("pending instance Status=%v body=%v", status, inv)
 	}
-	if status, _ := invOut["Status"].(string); status != store.SSMCommandStatusFailed {
-		t.Fatalf("stopped instance Status=%v body=%v", invOut["Status"], invOut)
+	stdout, _ := inv["StandardOutputContent"].(string)
+	if strings.Contains(stdout, "nope") {
+		t.Fatalf("pending instance ran the script: %q", stdout)
+	}
+	detail, _ := inv["StatusDetails"].(string)
+	if !strings.Contains(detail, "not running") {
+		t.Fatalf("detail=%q body=%v", detail, inv)
 	}
 }

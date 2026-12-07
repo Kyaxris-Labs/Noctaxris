@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.9.2
+
+Patch after 1.9.1. Docker Hub: `kyaxris/noctaxris` (`1.9.2`, `1.9`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+
+- No service behavior change. Run Command tests wait until an invocation leaves Pending. A stopped instance is Cancelled and does not run. A pending instance is Failed and does not run.
+
 ## 1.9.1
 
 Patch after 1.9.0: usage plan lookup retries under SQLite lock, and Cognito admin reads surface user attributes. Docker Hub: `kyaxris/noctaxris` (`1.9.1`, `1.9`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
