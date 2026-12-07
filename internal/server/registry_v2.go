@@ -450,6 +450,60 @@ func (s *Server) handleRegistryListTags(w http.ResponseWriter, r *http.Request, 
 	_, _ = w.Write(payload)
 }
 
+// manifestReferencedDigests lists config, layer, and child-manifest digests.
+// A name in the document does not by itself grant the bytes.
+func manifestReferencedDigests(body []byte) []string {
+	var doc struct {
+		Config struct {
+			Digest string `json:"digest"`
+		} `json:"config"`
+		Layers []struct {
+			Digest string `json:"digest"`
+		} `json:"layers"`
+		Manifests []struct {
+			Digest string `json:"digest"`
+		} `json:"manifests"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil
+	}
+	var out []string
+	if d := strings.TrimSpace(doc.Config.Digest); d != "" {
+		out = append(out, d)
+	}
+	for _, layer := range doc.Layers {
+		if d := strings.TrimSpace(layer.Digest); d != "" {
+			out = append(out, d)
+		}
+	}
+	for _, child := range doc.Manifests {
+		if d := strings.TrimSpace(child.Digest); d != "" {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// manifestNamesForeignBlob reports whether the manifest names a blob that was
+// uploaded to a different repository. A digest with no blob yet is not foreign.
+func (s *Server) manifestNamesForeignBlob(accountID, repoName string, body []byte) (bool, error) {
+	for _, digest := range manifestReferencedDigests(body) {
+		owned, err := s.store.RepositoryHasBlob(accountID, repoName, digest)
+		if err != nil {
+			return false, err
+		}
+		if owned {
+			continue
+		}
+		exists, err := s.ecrLayerBlobExists(digest)
+		if err != nil || !exists {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func (s *Server) handleRegistryBlob(w http.ResponseWriter, r *http.Request, accountID, repoName, digest string) {
 	digest = strings.TrimSpace(digest)
 	if digest == "" {
@@ -458,10 +512,26 @@ func (s *Server) handleRegistryBlob(w http.ResponseWriter, r *http.Request, acco
 	}
 	switch r.Method {
 	case http.MethodHead, http.MethodGet:
+		// Blobs share one content-addressed directory per data root, so a read
+		// must prove the named repository may serve this digest. Without this, a
+		// public repository can presign or fetch another repository's layer.
+		if _, err := registryBlobPath(s.cfg.DataRoot, digest); err != nil {
+			s.writeRegistryError(w, http.StatusBadRequest, "DIGEST_INVALID", "invalid digest")
+			return
+		}
+		allowed, err := s.store.RepositoryHasBlob(accountID, repoName, digest)
+		if err != nil || !allowed {
+			s.writeRegistryError(w, http.StatusNotFound, "BLOB_UNKNOWN", "blob unknown to registry")
+			return
+		}
 		s.serveRegistryBlob(w, r, digest)
 	case http.MethodPut:
 		if err := s.writeRegistryBlobFromRequest(r, digest); err != nil {
 			s.writeRegistryError(w, http.StatusBadRequest, "BLOB_UPLOAD_INVALID", "blob upload failed")
+			return
+		}
+		if err := s.store.RecordRepositoryBlob(accountID, repoName, digest); err != nil {
+			s.writeRegistryError(w, http.StatusInternalServerError, "UNKNOWN", "unable to record blob")
 			return
 		}
 		loc := fmt.Sprintf("/v2/%s/%s/blobs/%s", accountID, repoName, digest)
@@ -521,6 +591,10 @@ func (s *Server) handleRegistryBlobUpload(w http.ResponseWriter, r *http.Request
 		}
 		if err := s.finalizeRegistryUpload(uploadID, r, digest); err != nil {
 			s.writeRegistryError(w, http.StatusBadRequest, "BLOB_UPLOAD_INVALID", "blob upload failed")
+			return
+		}
+		if err := s.store.RecordRepositoryBlob(accountID, repoName, digest); err != nil {
+			s.writeRegistryError(w, http.StatusInternalServerError, "UNKNOWN", "unable to record blob")
 			return
 		}
 		loc := fmt.Sprintf("/v2/%s/%s/blobs/%s", accountID, repoName, digest)
@@ -823,6 +897,11 @@ func (s *Server) putRegistryManifest(w http.ResponseWriter, r *http.Request, acc
 		return
 	}
 	manifestDigest := digestpkg.SHA256.FromBytes(body).String()
+	foreign, err := s.manifestNamesForeignBlob(accountID, repoName, body)
+	if err != nil || foreign {
+		s.writeRegistryError(w, http.StatusBadRequest, "BLOB_UNKNOWN", "blob unknown to repository")
+		return
+	}
 
 	relPath, err := registryManifestRelPath(accountID, repoName, manifestDigest)
 	if err != nil {
@@ -845,6 +924,12 @@ func (s *Server) putRegistryManifest(w http.ResponseWriter, r *http.Request, acc
 	}
 	if _, err := s.store.PutImage(accountID, repoName, manifestDigest, tags, relPath); err != nil {
 		s.writeRegistryError(w, http.StatusInternalServerError, "UNKNOWN", "internal error")
+		return
+	}
+	// Record only the manifest digest. Digests named inside the document stay
+	// unassociated unless those blobs were uploaded to this repository.
+	if err := s.store.RecordRepositoryBlob(accountID, repoName, manifestDigest); err != nil {
+		s.writeRegistryError(w, http.StatusInternalServerError, "UNKNOWN", "unable to record manifest")
 		return
 	}
 

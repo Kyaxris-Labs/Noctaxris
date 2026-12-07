@@ -650,6 +650,12 @@ func (s *Server) ecrGetDownloadUrlForLayer(
 			"layerDigest is required.", readOnly, eventID, verified)
 		return
 	}
+	referenced, refErr := s.store.RepositoryHasBlob(meta.accountID, name, digest)
+	if refErr != nil || !referenced {
+		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "LayersNotFoundException",
+			"The specified layer is not available in the repository.", readOnly, eventID, verified)
+		return
+	}
 	exists, err := s.ecrLayerBlobExists(digest)
 	if err != nil {
 		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "InvalidParameterException",
@@ -823,6 +829,12 @@ func (s *Server) ecrPutImage(
 	if digest == "" {
 		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "InvalidParameterException",
 			"imageDigest is required.", readOnly, eventID, verified)
+		return
+	}
+	foreign, ferr := s.manifestNamesForeignBlob(meta.accountID, name, []byte(manifestBody))
+	if ferr != nil || foreign {
+		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "LayersNotFoundException",
+			"The specified layer is not available in the repository.", readOnly, eventID, verified)
 		return
 	}
 	relPath, err := registryManifestRelPath(verified.AccountID, name, digest)

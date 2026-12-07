@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 1.9.3
+
+Patch after 1.9.2. Docker Hub: `kyaxris/noctaxris` (`1.9.3`, `1.9`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+
+- ECR serves a layer only from the repository that uploaded it. Blobs share one content-addressed directory, so a digest that exists for another repository is `LayersNotFoundException` on `GetDownloadUrlForLayer` and `BLOB_UNKNOWN` on the registry blob route. A manifest that names that digest does not grant the bytes. Deleting a repository drops its blob associations.
+- Cognito user admin actions authorize against the user pool ARN. `cognito-idp` has no per-user resource type.
+- `AssumeRoleWithWebIdentity` returns `AssumeRoleWithWebIdentityResult`, including the token subject, audience, and provider. `AssumeRoleWithSAML` returns `AssumeRoleWithSAMLResult`. `AssumeRole` still returns `AssumeRoleResult`.
+
 ## 1.9.2
 
 Patch after 1.9.1. Docker Hub: `kyaxris/noctaxris` (`1.9.2`, `1.9`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).

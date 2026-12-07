@@ -72,6 +72,13 @@ CREATE TABLE IF NOT EXISTS ecr_images (
   PRIMARY KEY (account_id, repo_name, digest)
 );
 CREATE INDEX IF NOT EXISTS idx_ecr_images_repo ON ecr_images(account_id, repo_name);
+CREATE TABLE IF NOT EXISTS ecr_repo_blobs (
+  account_id TEXT NOT NULL,
+  repo_name TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (account_id, repo_name, digest)
+);
 CREATE TABLE IF NOT EXISTS ecr_auth_tokens (
   token_hash TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,
@@ -234,6 +241,9 @@ func (s *Store) DeleteRepository(accountID, name string) error {
 	}
 	if _, err := s.db.Exec(`DELETE FROM ecr_images WHERE account_id = ? AND repo_name = ?`, accountID, name); err != nil {
 		return fmt.Errorf("delete repository images %s: %w", name, err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM ecr_repo_blobs WHERE account_id = ? AND repo_name = ?`, accountID, name); err != nil {
+		return fmt.Errorf("delete repository blobs %s: %w", name, err)
 	}
 	res, err := s.db.Exec(`DELETE FROM ecr_repositories WHERE account_id = ? AND name = ?`, accountID, name)
 	if err != nil {
@@ -469,6 +479,55 @@ func scanImages(rows *sql.Rows, repoName string) ([]Image, error) {
 		out = []Image{}
 	}
 	return out, nil
+}
+
+// RecordRepositoryBlob associates a digest with a repository. Registry blobs
+// live in one content-addressed directory per data root, so this association is
+// what stops one repository from serving another repository's layer by digest.
+func (s *Store) RecordRepositoryBlob(accountID, repoName, digest string) error {
+	repoName = normalizeRepositoryName(repoName)
+	digest = strings.TrimSpace(digest)
+	if digest == "" {
+		return fmt.Errorf("record repository blob: digest is required")
+	}
+	if err := s.ensureRepositoryExists(accountID, repoName); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO ecr_repo_blobs (account_id, repo_name, digest, created_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(account_id, repo_name, digest) DO NOTHING`,
+		accountID, repoName, digest, time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return fmt.Errorf("record repository blob %s: %w", repoName, err)
+	}
+	return nil
+}
+
+// RepositoryHasBlob reports whether this repository uploaded the digest.
+// A manifest that merely names the digest does not count: blobs share one
+// content-addressed directory, so a name in a manifest would let one repository
+// serve another repository's layer.
+func (s *Store) RepositoryHasBlob(accountID, repoName, digest string) (bool, error) {
+	repoName = normalizeRepositoryName(repoName)
+	digest = strings.TrimSpace(digest)
+	if err := s.ensureRepositoryExists(accountID, repoName); err != nil {
+		return false, err
+	}
+	var found string
+	err := s.db.QueryRow(
+		`SELECT digest FROM ecr_repo_blobs
+		 WHERE account_id = ? AND repo_name = ? AND digest = ?`,
+		accountID, repoName, digest,
+	).Scan(&found)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return false, fmt.Errorf("repository blob lookup %s: %w", repoName, err)
 }
 
 // BatchGetImage returns images matching digests and/or tags. Missing entries are omitted.

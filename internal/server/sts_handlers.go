@@ -501,7 +501,7 @@ func (s *Server) handleAssumeRoleWithSAML(
 			verified.AccessKeyID, verified.AccountID, true)
 		return
 	}
-	s.mintAndWriteAssumeRole(w, r, requestID, eventID, verified, readOnly, accountID, roleName, roleARN, params.Get("RoleSessionName"))
+	s.mintAndWriteAssumeRole(w, r, requestID, eventID, verified, readOnly, accountID, roleName, roleARN, params.Get("RoleSessionName"), stsAssumeSAML, stsAssumeIdentity{})
 }
 
 func (s *Server) handleAssumeRoleWithWebIdentity(
@@ -612,7 +612,15 @@ func (s *Server) handleAssumeRoleWithWebIdentity(
 	if sessionName == "" {
 		sessionName = "web-identity"
 	}
-	s.mintAndWriteAssumeRole(w, r, requestID, eventID, verified, readOnly, accountID, roleName, roleARN, sessionName)
+	audience := ""
+	if len(claims.Audience) > 0 {
+		audience = claims.Audience[0]
+	}
+	s.mintAndWriteAssumeRole(w, r, requestID, eventID, verified, readOnly, accountID, roleName, roleARN, sessionName, stsAssumeWebIdentity, stsAssumeIdentity{
+		Subject:  claims.Subject,
+		Audience: audience,
+		Provider: claims.Issuer,
+	})
 }
 
 func (s *Server) handleGetDelegatedAccessToken(
@@ -654,6 +662,24 @@ func (s *Server) handleGetWebIdentityToken(
 		err.Error(), readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
 }
 
+type stsAssumeKind int
+
+const (
+	stsAssumeRole stsAssumeKind = iota
+	stsAssumeWebIdentity
+	stsAssumeSAML
+)
+
+// stsAssumeIdentity carries the verified token fields AWS returns beside the
+// credentials. Empty fields are omitted from the XML.
+type stsAssumeIdentity struct {
+	Subject     string
+	Audience    string
+	Provider    string
+	Issuer      string
+	SubjectType string
+}
+
 func (s *Server) mintAndWriteAssumeRole(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -661,6 +687,8 @@ func (s *Server) mintAndWriteAssumeRole(
 	verified *authn.Verified,
 	readOnly bool,
 	accountID, roleName, roleARN, sessionName string,
+	kind stsAssumeKind,
+	ident stsAssumeIdentity,
 ) {
 	if sessionName == "" {
 		sessionName = "session"
@@ -686,7 +714,7 @@ func (s *Server) mintAndWriteAssumeRole(
 	}
 	assumedARN := identity.RoleSessionPrincipal(accountID, roleName, sessionName, accessKeyID).ARN()
 	assumedID := fmt.Sprintf("%s:%s:%s", accountID, roleName, sessionName)
-	payload, err := sts.AssumeRoleXML(sts.AssumeRoleResult{
+	result := sts.AssumeRoleResult{
 		AccessKeyID:     accessKeyID,
 		SecretAccessKey: secret,
 		SessionToken:    sessionToken,
@@ -694,12 +722,31 @@ func (s *Server) mintAndWriteAssumeRole(
 		AssumedRoleARN:  assumedARN,
 		AssumedRoleID:   assumedID,
 		RequestID:       requestID,
-	})
+		Subject:         ident.Subject,
+		Audience:        ident.Audience,
+		Provider:        ident.Provider,
+		Issuer:          ident.Issuer,
+		SubjectType:     ident.SubjectType,
+	}
+	build := sts.AssumeRoleXML
+	action := "AssumeRole"
+	switch kind {
+	case stsAssumeWebIdentity:
+		// The CLI and SDKs parse AssumeRoleWithWebIdentityResult, not
+		// AssumeRoleResult. A shared element makes a 200 look like a parse error.
+		build = sts.AssumeRoleWithWebIdentityXML
+		action = "AssumeRoleWithWebIdentity"
+	case stsAssumeSAML:
+		build = sts.AssumeRoleWithSAMLXML
+		action = "AssumeRoleWithSAML"
+	case stsAssumeRole:
+	}
+	payload, err := build(result)
 	if err != nil {
 		s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-			"Unable to build AssumeRole response.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+			"Unable to build "+action+" response.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
 		return
 	}
 	s.writeXMLOK(w, requestID, payload)
-	s.writeSuccessAudit(r, requestID, eventID, verified, "sts.amazonaws.com", "AssumeRole", false)
+	s.writeSuccessAudit(r, requestID, eventID, verified, "sts.amazonaws.com", action, false)
 }

@@ -63,7 +63,7 @@ Tokens are RS256 with `kid`. ID token uses `aud` = client id and `token_use` = `
 
 ### Authz notes
 
-Identity `EvaluateFull` on management `cognito-idp:*`. Public IdP (no SigV4): `InitiateAuth`, `ConfirmForgotPassword`, `UpdateUserAttributes`, `GetUserAttributeVerificationCode`, `VerifyUserAttribute`, `RevokeToken`, `AssociateSoftwareToken`, `VerifySoftwareToken`, and `RespondToAuthChallenge`. Lab still requires SigV4 for `SignUp`, `ConfirmSignUp`, `ForgotPassword`, and `ResendConfirmationCode` (AWS Cognito exposes those unsigned). JWKS is public on loopback. PassRole applies only when configuring `RoleArn`.
+Identity `EvaluateFull` on management `cognito-idp:*`. `cognito-idp` resource types are `userpool` and `webacl`. `AdminCreateUser`, `AdminGetUser`, `AdminSetUserPassword`, `AdminDeleteUser`, `AdminDisableUser`, and `ListUsers` authorize against the user pool ARN. There is no per-user resource, so a policy cannot name one username. Public IdP (no SigV4): `InitiateAuth`, `ConfirmForgotPassword`, `UpdateUserAttributes`, `GetUserAttributeVerificationCode`, `VerifyUserAttribute`, `RevokeToken`, `AssociateSoftwareToken`, `VerifySoftwareToken`, and `RespondToAuthChallenge`. Lab still requires SigV4 for `SignUp`, `ConfirmSignUp`, `ForgotPassword`, and `ResendConfirmationCode` (AWS Cognito exposes those unsigned). JWKS is public on loopback. PassRole applies only when configuring `RoleArn`.
 
 ## How to verify / CLI smoke
 

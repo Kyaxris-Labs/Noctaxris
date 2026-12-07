@@ -23,12 +23,13 @@ func cognitoPoolResource(verified *authn.Verified, poolID string) string {
 	return store.CognitoPoolARN(cognitoRegion(verified), verified.AccountID, poolID)
 }
 
-// cognitoUserResource returns the user ARN when username is known; otherwise the pool ARN.
+// cognitoUserResource returns the resource ARN for user-level admin actions.
+//
+// Real cognito-idp defines only the userpool resource type. AdminGetUser,
+// AdminCreateUser, AdminDeleteUser, AdminDisableUser and
+// AdminSetUserPassword all authorize against the pool ARN; there is no
+// per-user resource, so a policy cannot scope these actions to one username.
+// See https://docs.aws.amazon.com/service-authorization/latest/reference/list_cognito-idp.html
 func cognitoUserResource(verified *authn.Verified, poolID, username string) string {
-	pool := cognitoPoolResource(verified, poolID)
-	username = strings.TrimSpace(username)
-	if pool == "*" || username == "" {
-		return pool
-	}
-	return pool + "/user/" + username
+	return cognitoPoolResource(verified, poolID)
 }

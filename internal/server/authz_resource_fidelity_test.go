@@ -87,6 +87,61 @@ func TestCognitoDescribeRequiresPoolResource(t *testing.T) {
 	}
 }
 
+func TestCognitoAdminUserActionsAuthorizeOnPoolArn(t *testing.T) {
+	// cognito-idp defines only the userpool resource type. AdminGetUser and the
+	// other user-level admin actions must authorize against the pool ARN; a
+	// policy that names the pool is enough, and there is no per-user resource.
+	srv, st, _ := newTestServerStore(t)
+	handler := srv.Handler()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	pool := cognitoMustOK(t, handler, "CreateUserPool", map[string]any{"PoolName": "admin-pool-action"}, now)
+	up, _ := pool["UserPool"].(map[string]any)
+	poolID, _ := up["Id"].(string)
+	poolARN := store.CognitoPoolARN(testRegion, testAccountID, poolID)
+
+	cognitoMustOK(t, handler, "AdminCreateUser", map[string]any{
+		"UserPoolId": poolID, "Username": "admin-pool-user", "TemporaryPassword": "TempPass1!",
+	}, now)
+
+	userName := "cognito-admin-pool-scoped"
+	if _, _, err := st.CreateUser(testAccountID, userName); err != nil {
+		t.Fatal(err)
+	}
+	akid, secret, err := st.CreateUserAccessKey(testAccountID, userName)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Before any grant the call is denied.
+	denied := mustJSONTargetCreds(t, handler, "AWSCognitoIdentityProviderService.AdminGetUser", "cognito-idp", map[string]any{
+		"UserPoolId": poolID, "Username": "admin-pool-user",
+	}, now, akid, secret)
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("AdminGetUser before grant status=%d body=%q", denied.Code, denied.Body.String())
+	}
+
+	// A pool-ARN Allow covers both ListUsers and AdminGetUser.
+	allow := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cognito-idp:AdminGetUser","cognito-idp:ListUsers"],"Resource":"` + poolARN + `"}]}`
+	userARN := "arn:aws:iam::" + testAccountID + ":user/" + userName
+	if err := st.PutInlinePolicy(userARN, "CognitoAdminPool", allow); err != nil {
+		t.Fatal(err)
+	}
+
+	got := mustJSONTargetCreds(t, handler, "AWSCognitoIdentityProviderService.AdminGetUser", "cognito-idp", map[string]any{
+		"UserPoolId": poolID, "Username": "admin-pool-user",
+	}, now, akid, secret)
+	if got.Code != http.StatusOK {
+		t.Fatalf("AdminGetUser with pool-ARN Allow status=%d body=%q", got.Code, got.Body.String())
+	}
+	list := mustJSONTargetCreds(t, handler, "AWSCognitoIdentityProviderService.ListUsers", "cognito-idp", map[string]any{
+		"UserPoolId": poolID,
+	}, now, akid, secret)
+	if list.Code != http.StatusOK {
+		t.Fatalf("ListUsers with pool-ARN Allow status=%d body=%q", list.Code, list.Body.String())
+	}
+}
+
 func TestS3PutObjectAclAndRetentionRequireActions(t *testing.T) {
 	srv, st, _ := newTestServerStore(t)
 	handler := srv.Handler()
