@@ -37,6 +37,10 @@ const (
 const (
 	// DefaultEC2DockerImage is used when ImageId is unknown or empty.
 	DefaultEC2DockerImage = "public.ecr.aws/docker/library/alpine:3.23"
+	// PublicCatalogAMIOwner is the account id on the shared AMI catalog.
+	// AWS prints this id for Amazon-published images. It is not the lab
+	// management account.
+	PublicCatalogAMIOwner = "137112412989"
 )
 
 const ec2Schema = `
@@ -143,7 +147,7 @@ type EC2AMI struct {
 
 // EC2CatalogAMIs returns the lab AMI catalog (friendly IDs used by RunInstances).
 func EC2CatalogAMIs() []EC2AMI {
-	const owner = "000000000001"
+	const owner = PublicCatalogAMIOwner
 	const created = "2024-01-01T00:00:00.000Z"
 	base := func(id, name, desc, docker string, aliases ...string) EC2AMI {
 		return EC2AMI{

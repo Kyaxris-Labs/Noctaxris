@@ -49,6 +49,7 @@ func (s *Server) lookupKey(accessKeyID string) (authn.ResolvedKey, error) {
 		SessionName:        ak.SessionName,
 		FederatedUser:      ak.FederatedUser,
 		SessionPolicy:      ak.SessionPolicy,
+		SourceIdentity:     ak.SourceIdentity,
 		ExpiresAt:          ak.ExpiresAt,
 		MFAAuthenticated:   ak.MFAAuthenticated,
 		MFAAuthenticatedAt: ak.MFAAuthenticatedAt,
@@ -303,13 +304,26 @@ func (s *Server) handleAssumeRole(
 			verified.AccessKeyID, verified.AccountID, true)
 		return
 	}
+	sourceIdentity, sourceErr := s.resolveAssumeSourceIdentity(verified, params.Get("SourceIdentity"), roleARN)
+	switch sourceErr {
+	case sourceIdentityInvalid:
+		s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
+			"SourceIdentity must be 2 to 64 characters from the set A-Z, a-z, 0-9, and =,.@-.", readOnly, r, eventID,
+			verified.AccessKeyID, verified.AccountID, true)
+		return
+	case sourceIdentityMismatch, sourceIdentityDenied:
+		s.writeAWSError(w, requestID, http.StatusForbidden, "AccessDenied",
+			"Not authorized to set sts:SourceIdentity.", readOnly, r, eventID,
+			verified.AccessKeyID, verified.AccountID, true)
+		return
+	}
 	trustKeys := s.conditionKeys(verified)
 	if ext := strings.TrimSpace(params.Get("ExternalId")); ext != "" {
 		trustKeys["sts:ExternalId"] = ext
 	}
-	if src := strings.TrimSpace(params.Get("SourceIdentity")); src != "" {
-		trustKeys["sts:SourceIdentity"] = src
-		trustKeys["aws:SourceIdentity"] = src
+	if sourceIdentity != "" {
+		trustKeys["sts:SourceIdentity"] = sourceIdentity
+		trustKeys["aws:SourceIdentity"] = sourceIdentity
 	}
 	decision := authz.EvaluateCrossAccount(authz.CrossAccountRequest{
 		Caller: authz.RequestContext{
@@ -344,22 +358,12 @@ func (s *Server) handleAssumeRole(
 		return
 	}
 
-	sessionPolicy := ""
-	if policy := params.Get("Policy"); policy != "" {
-		if unesc, err := url.QueryUnescape(policy); err == nil && unesc != "" {
-			sessionPolicy = unesc
-		} else {
-			sessionPolicy = policy
-		}
-	} else if policyARN := params.Get("PolicyArns.member.1.arn"); policyARN != "" {
-		p, err := s.store.GetManagedPolicy(policyARN)
-		if err != nil {
-			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Policy ARN not found.", readOnly, r, eventID,
-				verified.AccessKeyID, verified.AccountID, true)
-			return
-		}
-		sessionPolicy = p.Document
+	sessionPolicy, policyErr := s.resolveSessionPolicyPack(params)
+	if policyErr != nil {
+		s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
+			"Policy ARN not found.", readOnly, r, eventID,
+			verified.AccessKeyID, verified.AccountID, true)
+		return
 	}
 
 	roleRec, roleErr := s.store.GetRoleRecord(accountID, roleName)
@@ -400,13 +404,14 @@ func (s *Server) handleAssumeRole(
 	}
 	expires := s.tokenExpiresAt(duration)
 	accessKeyID, err := s.store.MintTempCredentialsOpts(store.MintTempOpts{
-		AccountID:     accountID,
-		RoleARN:       roleARN,
-		SessionName:   sessionName,
-		Secret:        secret,
-		SessionToken:  sessionToken,
-		Expires:       expires,
-		SessionPolicy: sessionPolicy,
+		AccountID:      accountID,
+		RoleARN:        roleARN,
+		SessionName:    sessionName,
+		Secret:         secret,
+		SessionToken:   sessionToken,
+		Expires:        expires,
+		SessionPolicy:  sessionPolicy,
+		SourceIdentity: sourceIdentity,
 	})
 	if err != nil {
 		s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
@@ -481,6 +486,56 @@ func (s *Server) isRoleChainingCaller(verified *authn.Verified) bool {
 	}
 }
 
+const (
+	sourceIdentityInvalid      = "invalid"
+	sourceIdentityMismatch     = "mismatch"
+	sourceIdentityDenied       = "denied"
+	actionSTSSetSourceIdentity = "sts:SetSourceIdentity"
+)
+
+// resolveAssumeSourceIdentity keeps a source identity stable across role
+// chaining. A new value requires sts:SetSourceIdentity on the role. A chained
+// request that names a different value is denied. An omitted value keeps the
+// caller's source identity.
+func (s *Server) resolveAssumeSourceIdentity(verified *authn.Verified, requested, roleARN string) (string, string) {
+	requested = strings.TrimSpace(requested)
+	existing := ""
+	if verified != nil {
+		existing = strings.TrimSpace(verified.SourceIdentity)
+	}
+	if existing != "" {
+		if requested != "" && requested != existing {
+			return "", sourceIdentityMismatch
+		}
+		return existing, ""
+	}
+	if requested == "" {
+		return "", ""
+	}
+	if !validSourceIdentity(requested) {
+		return "", sourceIdentityInvalid
+	}
+	if !s.authorize(verified, actionSTSSetSourceIdentity, roleARN) {
+		return "", sourceIdentityDenied
+	}
+	return requested, ""
+}
+
+func validSourceIdentity(v string) bool {
+	if len(v) < 2 || len(v) > 64 {
+		return false
+	}
+	for _, r := range v {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '=', r == ',', r == '.', r == '@', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) conditionKeys(verified *authn.Verified) map[string]string {
 	now := s.now().UTC()
 	keys := map[string]string{
@@ -511,6 +566,10 @@ func (s *Server) conditionKeys(verified *authn.Verified) map[string]string {
 	}
 	if ip := strings.TrimSpace(verified.SourceIP); ip != "" {
 		keys["aws:SourceIp"] = ip
+	}
+	if src := strings.TrimSpace(verified.SourceIdentity); src != "" {
+		keys["sts:SourceIdentity"] = src
+		keys["aws:SourceIdentity"] = src
 	}
 	if verified != nil && verified.MFAAuthenticated {
 		keys["aws:MultiFactorAuthPresent"] = "true"
@@ -714,7 +773,7 @@ func (s *Server) authorizeDataplaneOR(
 		return false
 	}
 	ctx := s.requestContext(verified, action, resource)
-	if authz.OrgFiltersDeny(ctx, in) {
+	if authz.OrgFiltersDeny(ctx, in) || s.resourceAccountRCPDenies(ctx, verified.AccountID, resourceAccountID) {
 		return false
 	}
 	if eval(ctx, in.IdentityDocs, resourceAccountID) != authz.Allow {
@@ -723,10 +782,8 @@ func (s *Server) authorizeDataplaneOR(
 	if authz.SessionOrBoundaryExplicitDeny(ctx, in) {
 		return false
 	}
-	if len(in.SessionDocs) > 0 {
-		if authz.Evaluate(ctx, in.SessionDocs) != authz.Allow {
-			return false
-		}
+	if !authz.SessionSetAllows(ctx, in.SessionDocs) {
+		return false
 	}
 	if authz.Evaluate(ctx, in.IdentityDocs) != authz.Allow {
 		return true
@@ -821,7 +878,7 @@ func (s *Server) authorizeDataplaneKMS(
 		return false
 	}
 	mergeEncryptionContextKeys(ctx.ConditionKeys, encCtx)
-	if authz.OrgFiltersDeny(ctx, in) {
+	if authz.OrgFiltersDeny(ctx, in) || s.resourceAccountRCPDenies(ctx, verified.AccountID, kmsResourceAccount(resource)) {
 		return false
 	}
 	if authz.EvaluateKMS(authz.KMSRequest{
@@ -837,10 +894,11 @@ func (s *Server) authorizeDataplaneKMS(
 			return false
 		}
 	}
-	if len(in.SessionDocs) > 0 {
-		if authz.Evaluate(ctx, in.SessionDocs) != authz.Allow {
-			return false
-		}
+	if authz.SessionOrBoundaryExplicitDeny(ctx, in) {
+		return false
+	}
+	if !authz.SessionSetAllows(ctx, in.SessionDocs) {
+		return false
 	}
 	return true
 }
@@ -877,10 +935,116 @@ func (s *Server) identityDocs(principal identity.Principal) ([]string, error) {
 }
 
 func (s *Server) sessionPolicyDocs(verified *authn.Verified) []string {
-	if verified == nil || verified.SessionPolicy == "" {
+	if verified == nil {
 		return nil
 	}
-	return []string{verified.SessionPolicy}
+	return splitSessionPolicies(verified.SessionPolicy)
+}
+
+// resourceAccountRCPDenies applies the resource owner's RCP on a cross-account
+// call. The caller account's RCP is already in evalInputs. A load error denies.
+func (s *Server) resourceAccountRCPDenies(ctx authz.RequestContext, callerAccount, resourceAccount string) bool {
+	resourceAccount = strings.TrimSpace(resourceAccount)
+	if resourceAccount == "" || resourceAccount == callerAccount || s.store.IsManagementAccount(resourceAccount) {
+		return false
+	}
+	_, rcp, err := s.store.OrgFilterDocsForAccount(resourceAccount)
+	if err != nil {
+		return true
+	}
+	if len(rcp) == 0 {
+		return false
+	}
+	return authz.OrgFiltersDeny(ctx, authz.EvalInputs{RCPDocs: rcp})
+}
+
+func kmsResourceAccount(resource string) string {
+	accountID, _, ok := kmsKeyResource(resource)
+	if !ok {
+		return ""
+	}
+	return accountID
+}
+
+// splitSessionPolicies reads one inline document or a JSON array of documents
+// stored for an intersected session policy set.
+func splitSessionPolicies(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if strings.HasPrefix(raw, "[") {
+		var docs []string
+		if err := json.Unmarshal([]byte(raw), &docs); err == nil && len(docs) > 0 {
+			out := make([]string, 0, len(docs))
+			for _, doc := range docs {
+				doc = strings.TrimSpace(doc)
+				if doc != "" {
+					out = append(out, doc)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	return []string{raw}
+}
+
+// packSessionPolicies stores one document as itself and several as a JSON array
+// so each document can be intersected later.
+// resolveSessionPolicyPack loads the inline Policy and every PolicyArns member.
+// The stored value is one document, or a JSON array when more than one applies.
+func (s *Server) resolveSessionPolicyPack(params url.Values) (string, error) {
+	var docs []string
+	if policy := strings.TrimSpace(params.Get("Policy")); policy != "" {
+		if unesc, err := url.QueryUnescape(policy); err == nil && strings.TrimSpace(unesc) != "" {
+			policy = unesc
+		}
+		policy = strings.TrimSpace(policy)
+		if strings.HasPrefix(policy, "arn:") {
+			p, err := s.store.GetManagedPolicy(policy)
+			if err != nil {
+				return "", err
+			}
+			policy = p.Document
+		}
+		docs = append(docs, policy)
+	}
+	for i := 1; i <= 10; i++ {
+		arn := strings.TrimSpace(params.Get(fmt.Sprintf("PolicyArns.member.%d.arn", i)))
+		if arn == "" {
+			continue
+		}
+		p, err := s.store.GetManagedPolicy(arn)
+		if err != nil {
+			return "", err
+		}
+		docs = append(docs, p.Document)
+	}
+	return packSessionPolicies(docs), nil
+}
+
+func packSessionPolicies(docs []string) string {
+	cleaned := make([]string, 0, len(docs))
+	for _, doc := range docs {
+		doc = strings.TrimSpace(doc)
+		if doc != "" {
+			cleaned = append(cleaned, doc)
+		}
+	}
+	switch len(cleaned) {
+	case 0:
+		return ""
+	case 1:
+		return cleaned[0]
+	default:
+		raw, err := json.Marshal(cleaned)
+		if err != nil {
+			return cleaned[0]
+		}
+		return string(raw)
+	}
 }
 
 func (s *Server) writeXMLOK(w http.ResponseWriter, requestID string, payload []byte) {

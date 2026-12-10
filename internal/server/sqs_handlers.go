@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -59,6 +60,15 @@ func (s *Server) handleSQS(
 		q, resolveErr := s.resolveSQSQueue(accountID, params)
 		if resolveErr != nil {
 			if errors.Is(resolveErr, store.ErrNoSuchQueue) {
+				// Authorize against the queue ARN the caller named before
+				// reporting it missing, so a missing queue and a denied queue
+				// answer the same way for a caller with no permission.
+				queueARN := sqsResolveFailureARN(region, accountID, params)
+				if queueARN != "" && !s.authorizeSQS(verified, normalizeAction(action), queueARN, "", accountID) {
+					s.writeSQSError(w, r, requestID, http.StatusForbidden, "AccessDenied",
+						"User is not authorized to perform "+normalizeAction(action)+".", readOnly, eventID, verified)
+					return
+				}
 				s.writeSQSError(w, r, requestID, http.StatusBadRequest, "AWS.SimpleQueueService.NonExistentQueue",
 					"The specified queue does not exist.", readOnly, eventID, verified)
 				return
@@ -269,12 +279,54 @@ func (s *Server) authorizeSQS(verified *authn.Verified, action, resource, queueP
 
 func (s *Server) resolveSQSQueue(accountID string, params map[string]any) (store.Queue, error) {
 	if url, _ := params["QueueUrl"].(string); strings.TrimSpace(url) != "" {
+		// Queue URLs resolve across accounts; the handler then authorizes against
+		// the resolved queue's account and policy, which is how a cross-account
+		// queue policy grants access.
 		return s.store.GetQueueByURL(strings.TrimSpace(url))
 	}
 	if name, _ := params["QueueName"].(string); strings.TrimSpace(name) != "" {
 		return s.store.GetQueue(accountID, strings.TrimSpace(name))
 	}
 	return store.Queue{}, errors.New("missing queue")
+}
+
+// sqsResolveFailureARN builds the queue ARN a failed resolve should be
+// authorized against. It returns "" when the request named no queue.
+func sqsResolveFailureARN(region, accountID string, params map[string]any) string {
+	if name, _ := params["QueueName"].(string); strings.TrimSpace(name) != "" {
+		return store.QueueARN(region, accountID, strings.TrimSpace(name))
+	}
+	rawURL, _ := params["QueueUrl"].(string)
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return ""
+	}
+	if resolved, err := url.Parse(rawURL); err == nil {
+		parts := strings.Split(strings.Trim(resolved.Path, "/"), "/")
+		if len(parts) == 2 && parts[1] != "" {
+			queueAccount := accountID
+			if isQueueAccountID(parts[0]) {
+				queueAccount = parts[0]
+			}
+			return store.QueueARN(region, queueAccount, parts[1])
+		}
+		if len(parts) == 1 && parts[0] != "" {
+			return store.QueueARN(region, accountID, parts[0])
+		}
+	}
+	return ""
+}
+
+func isQueueAccountID(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func sqsEndpointHost(r *http.Request) string {

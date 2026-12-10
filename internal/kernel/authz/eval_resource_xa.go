@@ -37,9 +37,9 @@ func EvaluateResourceAccess(req ResourceAccessRequest) Decision {
 
 	var identityDeny bool
 	var identityUnknown bool
-	if !req.Caller.Principal.IsRoot {
-		identityDeny, _, identityUnknown = policyEffectHits(req.Caller, req.IdentityDocs)
-	}
+	// Identity explicit Deny and catalog-unknown must apply to root as well; only
+	// the identity Allow short-circuit is root-specific (via Evaluate).
+	identityDeny, _, identityUnknown = policyEffectHits(req.Caller, req.IdentityDocs)
 	var resourceDeny, resourceAllowDirect, resourceAllowDelegated bool
 	var resourceUnknown bool
 	if strings.TrimSpace(req.ResourcePolicyDoc) != "" {

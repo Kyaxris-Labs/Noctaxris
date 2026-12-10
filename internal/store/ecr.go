@@ -83,6 +83,8 @@ CREATE TABLE IF NOT EXISTS ecr_auth_tokens (
   token_hash TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,
   principal TEXT NOT NULL DEFAULT '',
+  repo_name TEXT NOT NULL DEFAULT '',
+  layer_digest TEXT NOT NULL DEFAULT '',
   expires_at TEXT NOT NULL,
   issued_at TEXT NOT NULL
 );
@@ -119,6 +121,24 @@ func RepositoryURI(accountID, name string) string {
 
 func normalizeRepositoryName(name string) string {
 	return strings.TrimSpace(name)
+}
+
+// RepositoryNameEscapes reports a name that filepath.Join would resolve outside
+// the repository directory. AWS repository names may contain slash separators.
+// They may not contain empty segments, dot segments, or a backslash.
+func RepositoryNameEscapes(name string) bool {
+	if name == "" || strings.Contains(name, `\`) || strings.Contains(name, "..") {
+		return true
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") {
+		return true
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == "" || part == "." || part == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 type repositoryRow struct {
@@ -159,6 +179,9 @@ func (s *Store) CreateRepository(accountID, region, name string) (Repository, er
 	name = normalizeRepositoryName(name)
 	if name == "" {
 		return Repository{}, fmt.Errorf("create repository: name is required")
+	}
+	if RepositoryNameEscapes(name) {
+		return Repository{}, fmt.Errorf("create repository: invalid repository name")
 	}
 	if region == "" {
 		region = DefaultECRRegion
@@ -505,6 +528,24 @@ func (s *Store) RecordRepositoryBlob(accountID, repoName, digest string) error {
 	return nil
 }
 
+// ForgetRepositoryBlob removes one repository's association for a digest.
+// The blob bytes stay in the content-addressed directory for other repositories.
+func (s *Store) ForgetRepositoryBlob(accountID, repoName, digest string) error {
+	repoName = normalizeRepositoryName(repoName)
+	digest = strings.TrimSpace(digest)
+	if digest == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`DELETE FROM ecr_repo_blobs WHERE account_id = ? AND repo_name = ? AND digest = ?`,
+		accountID, repoName, digest,
+	)
+	if err != nil {
+		return fmt.Errorf("forget repository blob %s: %w", repoName, err)
+	}
+	return nil
+}
+
 // RepositoryHasBlob reports whether this repository uploaded the digest.
 // A manifest that merely names the digest does not count: blobs share one
 // content-addressed directory, so a name in a manifest would let one repository
@@ -664,6 +705,22 @@ func newAuthToken() (string, error) {
 // IssueAuthorizationToken stores a hashed lab ECR auth token and returns the plaintext once.
 // ttl zero uses DefaultAuthTokenTTL.
 func (s *Store) IssueAuthorizationToken(accountID, principal string, ttl time.Duration) (string, time.Time, error) {
+	return s.issueAuthorizationToken(accountID, principal, "", "", ttl)
+}
+
+// IssueScopedAuthorizationToken issues a token that may only read one layer of
+// one repository. A presigned layer URL carries this instead of a registry-wide
+// credential, so a leaked URL cannot push images or read other blobs.
+func (s *Store) IssueScopedAuthorizationToken(accountID, principal, repoName, layerDigest string, ttl time.Duration) (string, time.Time, error) {
+	repoName = strings.TrimSpace(repoName)
+	layerDigest = strings.TrimSpace(layerDigest)
+	if repoName == "" || layerDigest == "" {
+		return "", time.Time{}, fmt.Errorf("issue scoped authorization token: repository and digest required")
+	}
+	return s.issueAuthorizationToken(accountID, principal, repoName, layerDigest, ttl)
+}
+
+func (s *Store) issueAuthorizationToken(accountID, principal, repoName, layerDigest string, ttl time.Duration) (string, time.Time, error) {
 	if strings.TrimSpace(accountID) == "" {
 		return "", time.Time{}, fmt.Errorf("issue authorization token: account id required")
 	}
@@ -677,8 +734,10 @@ func (s *Store) IssueAuthorizationToken(accountID, principal string, ttl time.Du
 	issued := time.Now().UTC()
 	expires := issued.Add(ttl)
 	_, err = s.db.Exec(
-		`INSERT INTO ecr_auth_tokens (token_hash, account_id, principal, expires_at, issued_at) VALUES (?, ?, ?, ?, ?)`,
-		hashAuthToken(token), accountID, strings.TrimSpace(principal), expires.Format(time.RFC3339), issued.Format(time.RFC3339),
+		`INSERT INTO ecr_auth_tokens (token_hash, account_id, principal, repo_name, layer_digest, expires_at, issued_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		hashAuthToken(token), accountID, strings.TrimSpace(principal), repoName, layerDigest,
+		expires.Format(time.RFC3339), issued.Format(time.RFC3339),
 	)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("issue authorization token: %w", err)
@@ -686,29 +745,53 @@ func (s *Store) IssueAuthorizationToken(accountID, principal string, ttl time.Du
 	return token, expires, nil
 }
 
+// AuthorizationTokenScope describes what an ECR auth token may be used for.
+// Empty RepoName means the token is account-wide, as GetAuthorizationToken
+// issues. A set RepoName with LayerDigest limits the token to reading that one
+// blob.
+type AuthorizationTokenScope struct {
+	AccountID   string
+	Principal   string
+	RepoName    string
+	LayerDigest string
+}
+
 // ValidateAuthorizationToken checks a previously issued token hash and expiry.
 func (s *Store) ValidateAuthorizationToken(token string) (accountID, principal string, expiresAt time.Time, err error) {
+	scope, expiresAt, err := s.ValidateAuthorizationTokenScope(token)
+	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	return scope.AccountID, scope.Principal, expiresAt, nil
+}
+
+// ValidateAuthorizationTokenScope validates a token and returns its scope.
+func (s *Store) ValidateAuthorizationTokenScope(token string) (AuthorizationTokenScope, time.Time, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
-		return "", "", time.Time{}, ErrInvalidAuthorizationToken
+		return AuthorizationTokenScope{}, time.Time{}, ErrInvalidAuthorizationToken
 	}
-	var expiresRaw string
-	err = s.db.QueryRow(
-		`SELECT account_id, principal, expires_at FROM ecr_auth_tokens WHERE token_hash = ?`,
+	var (
+		scope      AuthorizationTokenScope
+		expiresRaw string
+	)
+	err := s.db.QueryRow(
+		`SELECT account_id, principal, COALESCE(repo_name, ''), COALESCE(layer_digest, ''), expires_at
+		 FROM ecr_auth_tokens WHERE token_hash = ?`,
 		hashAuthToken(token),
-	).Scan(&accountID, &principal, &expiresRaw)
+	).Scan(&scope.AccountID, &scope.Principal, &scope.RepoName, &scope.LayerDigest, &expiresRaw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", time.Time{}, ErrInvalidAuthorizationToken
+			return AuthorizationTokenScope{}, time.Time{}, ErrInvalidAuthorizationToken
 		}
-		return "", "", time.Time{}, fmt.Errorf("validate authorization token: %w", err)
+		return AuthorizationTokenScope{}, time.Time{}, fmt.Errorf("validate authorization token: %w", err)
 	}
 	expiresAt, parseErr := time.Parse(time.RFC3339, expiresRaw)
 	if parseErr != nil {
-		return "", "", time.Time{}, fmt.Errorf("validate authorization token: parse expiry: %w", parseErr)
+		return AuthorizationTokenScope{}, time.Time{}, fmt.Errorf("validate authorization token: parse expiry: %w", parseErr)
 	}
 	if time.Now().UTC().After(expiresAt) {
-		return "", "", time.Time{}, ErrExpiredAuthorizationToken
+		return AuthorizationTokenScope{}, time.Time{}, ErrExpiredAuthorizationToken
 	}
-	return accountID, principal, expiresAt, nil
+	return scope, expiresAt, nil
 }

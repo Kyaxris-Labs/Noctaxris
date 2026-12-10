@@ -248,3 +248,26 @@ func TestAccessKeyCacheExpiredTempStillLoadable(t *testing.T) {
 		t.Fatalf("cached ExpiresAt=%v", ak2.ExpiresAt)
 	}
 }
+
+func TestTempCredentialKeepsSourceIdentity(t *testing.T) {
+	st := openTestStore(t)
+	keyID, err := st.MintTempCredentialsOpts(store.MintTempOpts{
+		AccountID:      "000000000001",
+		RoleARN:        "arn:aws:iam::000000000001:role/lab",
+		SessionName:    "lab",
+		Secret:         "temp-secret",
+		SessionToken:   "temp-token",
+		SourceIdentity: "caller@lab",
+		Expires:        time.Now().UTC().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ak, err := st.LookupAccessKeyRecord(keyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ak.SourceIdentity != "caller@lab" {
+		t.Fatalf("SourceIdentity=%q", ak.SourceIdentity)
+	}
+}

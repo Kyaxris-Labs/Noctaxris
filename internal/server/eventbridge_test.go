@@ -156,7 +156,7 @@ func TestEventBridgePutEventsDeliversToLambda(t *testing.T) {
 		"FunctionName": "evt-target-fn",
 		"StatementId":  "events-root",
 		"Action":       "lambda:InvokeFunction",
-		"Principal":    "arn:aws:iam::" + testAccountID + ":root",
+		"Principal":    "events.amazonaws.com",
 	}, now)
 	if addRec.Code != http.StatusOK {
 		t.Fatalf("AddPermission status=%d body=%q", addRec.Code, addRec.Body.String())

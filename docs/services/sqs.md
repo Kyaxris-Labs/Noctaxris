@@ -20,11 +20,15 @@ Lab-complete standard and FIFO queues: send/receive/delete (including batch and 
 
 Queue and message metadata live in SQLite. Message bodies use SSE-SQS or SSE-KMS when configured.
 
-A path-style `QueueUrl` (`http://host:port/<account>/<name>`) resolves the queue when the host or port differs from the URL stored at create. The account segment must be 12 digits. An exact stored URL still wins. Authorization uses the queue owner and queue policy.
+A path-style `QueueUrl` (`http://host:port/<account>/<name>`) resolves the queue when the host or port differs from the URL stored at create. The account segment must be 12 digits. A cache miss uses that account segment, so a URL that names another account does not fall back to the caller account. An exact stored URL still wins. Authorization uses the queue owner and queue policy.
 
 ### Authz notes
 
 SQS uses `EvaluateSQS` with the queue owner account from store metadata (or queue ARN account). Same-account access: allow if identity **or** queue policy Allows. Cross-account access: allow only when identity **and** queue policy both Allow (empty queue policy denies cross-account callers). Explicit Deny in either wins. Org SCP/RCP filters apply before evaluation. When identity Allows, permissions boundary and session intersect. `CreateQueue` requires identity Allow for `sqs:CreateQueue` (a Policy attribute on create does not authorize the create call).
+
+A queue that does not exist is not reported before authorization. A failed `QueueUrl` or `QueueName` resolve authorizes against the queue ARN built from the request, then reports `AWS.SimpleQueueService.NonExistentQueue` or `AccessDenied`.
+
+`ListQueues` treats `QueueNamePrefix` literally. A prefix containing `%` or `_` matches those characters and does not act as a `LIKE` wildcard.
 
 ## How to verify / CLI smoke
 

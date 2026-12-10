@@ -817,6 +817,22 @@
       "value": "dynamodb:BatchExecuteStatement"
     },
     {
+      "name": "ActionDynamoDBPartiQLDelete",
+      "value": "dynamodb:PartiQLDelete"
+    },
+    {
+      "name": "ActionDynamoDBPartiQLInsert",
+      "value": "dynamodb:PartiQLInsert"
+    },
+    {
+      "name": "ActionDynamoDBPartiQLSelect",
+      "value": "dynamodb:PartiQLSelect"
+    },
+    {
+      "name": "ActionDynamoDBPartiQLUpdate",
+      "value": "dynamodb:PartiQLUpdate"
+    },
+    {
       "name": "ActionDynamoDBStreamsListStreams",
       "value": "dynamodbstreams:ListStreams"
     },
@@ -2625,6 +2641,10 @@
       "value": "apigateway:GetIntegration"
     },
     {
+      "name": "ActionAPIGatewayTestInvokeMethod",
+      "value": "apigateway:TestInvokeMethod"
+    },
+    {
       "name": "ActionAPIGatewayCreateDeployment",
       "value": "apigateway:CreateDeployment"
     },
@@ -4040,6 +4060,7 @@
     "apigateway:GetUsagePlans",
     "apigateway:PutIntegration",
     "apigateway:PutMethod",
+    "apigateway:TestInvokeMethod",
     "apigateway:UpdateUsagePlan",
     "apigatewayv2:CreateApi",
     "apigatewayv2:CreateAuthorizer",
@@ -4300,6 +4321,10 @@
     "dynamodb:GetResourcePolicy",
     "dynamodb:ListTables",
     "dynamodb:ListTagsOfResource",
+    "dynamodb:PartiQLDelete",
+    "dynamodb:PartiQLInsert",
+    "dynamodb:PartiQLSelect",
+    "dynamodb:PartiQLUpdate",
     "dynamodb:PutItem",
     "dynamodb:PutResourcePolicy",
     "dynamodb:Query",
@@ -5008,7 +5033,7 @@
     "wafv2:UpdateIPSet",
     "wafv2:UpdateWebACL"
   ],
-  "count": 1001,
+  "count": 1006,
   "source": "Action* constants in actions.go",
-  "generated": "2026-12-07T08:02:22.608548+00:00"
+  "generated": "2026-12-09T18:24:22.833319+00:00"
 }

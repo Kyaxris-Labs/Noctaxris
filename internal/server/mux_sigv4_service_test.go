@@ -25,6 +25,25 @@ func TestSigV4ServiceMatchesAction(t *testing.T) {
 	if sigv4ServiceMatchesAction("sts", "dynamodb:GetItem") {
 		t.Fatal("sts must not run dynamodb")
 	}
+	// Data-plane IoT signing names must not reach control-plane iot:* actions.
+	for _, scope := range []string{"iotdata", "iot-data", "iotdevicegateway", "iot-jobs-data", "iotjobsdata"} {
+		if sigv4ServiceMatchesAction(scope, "iot:CreateThing") {
+			t.Fatalf("%s scope must not run iot:CreateThing", scope)
+		}
+		if sigv4ServiceMatchesAction(scope, "iot:ListThings") {
+			t.Fatalf("%s scope must not run iot:ListThings", scope)
+		}
+	}
+	// The documented shadow/retained reads keep working with a data-plane name.
+	if !sigv4ServiceMatchesAction("iotdata", "iot:GetRetainedMessage") {
+		t.Fatal("iotdata must still read a retained message")
+	}
+	if !sigv4ServiceMatchesAction("iotdata", "iot-data:GetThingShadow") {
+		t.Fatal("iotdata must still read a shadow")
+	}
+	if sigv4ServiceMatchesAction("iotdevicegateway", "iot:GetRetainedMessage") {
+		t.Fatal("only the listed read actions accept a data-plane name")
+	}
 	if !sigv4ServiceMatchesAction("kms", "kms:Decrypt") {
 		t.Fatal("kms Decrypt")
 	}
@@ -139,5 +158,30 @@ func TestIoTRESTAfterAuthBindsDataPlaneService(t *testing.T) {
 	}
 	if !isIoTRESTAfterAuth(ep, &authn.Verified{Service: "iot"}) {
 		t.Fatal("iot GET /endpoint")
+	}
+}
+
+func TestQueryShortNameStaysWithSigningService(t *testing.T) {
+	t.Parallel()
+	if queryShortNameMatchesService("sqs", "CreateUser") {
+		t.Fatal("sqs must not own iam:CreateUser")
+	}
+	if !queryShortNameMatchesService("kms", "ReEncrypt") {
+		t.Fatal("kms ReEncrypt is an API name")
+	}
+	if !queryShortNameMatchesService("sqs", "CreateQueue") {
+		t.Fatal("sqs CreateQueue")
+	}
+	if !foreignCatalogShortName("sqs", "FreezeClock") {
+		t.Fatal("FreezeClock belongs to the lab service, not sqs")
+	}
+	if !foreignCatalogShortName("sqs", "RunInstances") {
+		t.Fatal("RunInstances belongs to ec2, not sqs")
+	}
+	if foreignCatalogShortName("ec2", "RunInstances") {
+		t.Fatal("ec2 owns RunInstances")
+	}
+	if foreignCatalogShortName("kms", "ReEncrypt") {
+		t.Fatal("ReEncrypt is not a catalog short name")
 	}
 }

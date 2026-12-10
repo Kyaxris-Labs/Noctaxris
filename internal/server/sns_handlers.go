@@ -72,8 +72,7 @@ func (s *Server) handleSNS(
 		topic, err = s.store.GetTopicByARN(arn)
 		if err != nil {
 			if errors.Is(err, store.ErrNoSuchTopic) {
-				s.writeSNSError(w, r, requestID, http.StatusNotFound, "NotFound",
-					"Topic does not exist.", readOnly, eventID, verified)
+				s.snsMissingTopic(w, r, requestID, eventID, verified, readOnly, action, arn)
 				return
 			}
 			s.writeSNSError(w, r, requestID, http.StatusInternalServerError, "InternalError",
@@ -159,8 +158,7 @@ func (s *Server) handleSNS(
 		topic, err = s.resolveSNSTopic(accountID, params)
 		if err != nil {
 			if errors.Is(err, store.ErrNoSuchTopic) {
-				s.writeSNSError(w, r, requestID, http.StatusNotFound, "NotFound",
-					"Topic does not exist.", readOnly, eventID, verified)
+				s.snsMissingTopic(w, r, requestID, eventID, verified, readOnly, action, snsRequestedTopicARN(verified, params))
 				return
 			}
 			if err.Error() == "missing topic" {
@@ -382,6 +380,35 @@ func (s *Server) authorizeSNS(verified *authn.Verified, action, resource, topicP
 			ResourceAccountID: resourceAccountID,
 		})
 	})
+}
+
+func snsRequestedTopicARN(verified *authn.Verified, params url.Values) string {
+	if arn := strings.TrimSpace(params.Get("TopicArn")); arn != "" {
+		return arn
+	}
+	name := strings.TrimSpace(params.Get("Name"))
+	if name == "" || verified == nil {
+		return ""
+	}
+	return store.TopicARN(verified.Region, verified.AccountID, name)
+}
+
+// snsMissingTopic authorizes the named topic before telling the caller it is absent.
+func (s *Server) snsMissingTopic(
+	w http.ResponseWriter,
+	r *http.Request,
+	requestID, eventID string,
+	verified *authn.Verified,
+	readOnly bool,
+	action, topicARN string,
+) {
+	if topicARN == "" || !s.authorizeSNS(verified, action, topicARN, "") {
+		s.writeSNSError(w, r, requestID, http.StatusForbidden, "AuthorizationError",
+			"User is not authorized to perform "+action+".", readOnly, eventID, verified)
+		return
+	}
+	s.writeSNSError(w, r, requestID, http.StatusNotFound, "NotFound",
+		"Topic does not exist.", readOnly, eventID, verified)
 }
 
 func (s *Server) resolveSNSTopic(accountID string, params url.Values) (store.Topic, error) {

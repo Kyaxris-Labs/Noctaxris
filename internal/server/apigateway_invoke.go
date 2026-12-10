@@ -103,7 +103,7 @@ func (s *Server) handleHTTPAPIInvoke(w http.ResponseWriter, r *http.Request, bod
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if err := s.verifyAPIGatewayJWT(token, authzRow.JWTIssuer, authzRow.JWTAudience, s.now(), "access"); err != nil {
+		if err := s.verifyAPIGatewayJWT(token, authzRow.JWTIssuer, authzRow.JWTAudience, s.authClock(), "access"); err != nil {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -129,7 +129,7 @@ func (s *Server) handleHTTPAPIInvoke(w http.ResponseWriter, r *http.Request, bod
 		}
 		verified = &authn.Verified{AccountID: accountID, Region: region, Service: "execute-api"}
 	case store.APIGatewayAuthIAM:
-		v, err := authn.Verify(r, body, s.now(), sigv4Skew, s.lookupKey)
+		v, err := authn.Verify(r, body, s.authClock(), sigv4Skew, s.lookupKey)
 		if err != nil {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return

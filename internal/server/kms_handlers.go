@@ -46,6 +46,21 @@ func (s *Server) handleKMS(
 	keyParam, _ := params["KeyId"].(string)
 	aliasParam, _ := params["AliasName"].(string)
 
+	// A missing key must not answer differently for a caller that has no
+	// permission on it. Each resolution failure below asks this helper whether
+	// the caller's identity would allow the action on the key ARN it named, and
+	// only then reports NotFound.
+	writeLookupError := func(identifier, message string) {
+		kmsAction := normalizeAction(action)
+		if s.authorizeDataplaneKMS(verified, kmsAction, s.kmsProvisionalARN(accountID, identifier), "", false, nil) {
+			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
+				message, readOnly, eventID, verified)
+			return
+		}
+		s.writeKMSError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+			"User is not authorized to perform "+kmsAction+".", readOnly, eventID, verified)
+	}
+
 	switch action {
 	case catalog.ActionKMSCreateKey, "CreateKey",
 		catalog.ActionKMSListKeys, "ListKeys",
@@ -65,21 +80,33 @@ func (s *Server) handleKMS(
 		}
 		keyID, err = s.store.ResolveKeyID(accountID, targetID)
 		if err != nil {
-			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-				"Key not found.", readOnly, eventID, verified)
+			writeLookupError(targetID, "Key not found.")
 			return
 		}
-	case catalog.ActionKMSDeleteAlias, "DeleteAlias",
-		catalog.ActionKMSUpdateAlias, "UpdateAlias":
+	case catalog.ActionKMSDeleteAlias, "DeleteAlias":
 		needsKey = false
 		resource = "*"
+	case catalog.ActionKMSUpdateAlias, "UpdateAlias":
+		// Retargeting an alias touches the destination CMK, so authorize
+		// against that key and its key policy rather than a bare "*".
+		targetID, _ := params["TargetKeyId"].(string)
+		if strings.TrimSpace(targetID) == "" {
+			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
+				"TargetKeyId is required.", readOnly, eventID, verified)
+			return
+		}
+		needsKey = true
+		keyID, err = s.store.ResolveKeyID(accountID, targetID)
+		if err != nil {
+			writeLookupError(targetID, "Target key not found.")
+			return
+		}
 	case catalog.ActionKMSDecrypt, "Decrypt":
 		needsKey = true
 		if keyParam != "" {
 			keyID, err = s.store.ResolveKeyID(accountID, keyParam)
 			if err != nil {
-				s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-					"Key not found.", readOnly, eventID, verified)
+				writeLookupError(keyParam, "Key not found.")
 				return
 			}
 		} else {
@@ -97,19 +124,41 @@ func (s *Server) handleKMS(
 			}
 			keyID, err = s.store.ResolveKeyID(accountID, embedded)
 			if err != nil {
-				s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-					"Key not found.", readOnly, eventID, verified)
+				writeLookupError(embedded, "Key not found.")
 				return
 			}
 		}
 	case catalog.ActionKMSRetireGrant, "RetireGrant":
-		needsKey = false
-		if keyParam != "" {
-			keyID, err = s.store.ResolveKeyID(accountID, keyParam)
-			if err == nil {
-				needsKey = true
+		// A grant belongs to exactly one CMK. Authorization uses that key even
+		// when the caller also sends a KeyId, so a key they control cannot
+		// retire a grant on a different CMK.
+		grantID, _ := params["GrantId"].(string)
+		grantID = strings.TrimSpace(grantID)
+		if grantID == "" {
+			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
+				"GrantId is required.", readOnly, eventID, verified)
+			return
+		}
+		grantKey, grantErr := s.store.GrantKeyID(grantID)
+		if grantErr != nil {
+			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
+				"Grant not found.", readOnly, eventID, verified)
+			return
+		}
+		if strings.TrimSpace(keyParam) != "" {
+			supplied, resolveErr := s.store.ResolveKeyID(accountID, keyParam)
+			if resolveErr != nil {
+				writeLookupError(keyParam, "Key not found.")
+				return
+			}
+			if supplied != grantKey {
+				s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
+					"Grant not found.", readOnly, eventID, verified)
+				return
 			}
 		}
+		keyID = grantKey
+		needsKey = true
 	case catalog.ActionKMSRevokeGrant, "RevokeGrant":
 		needsKey = true
 		if keyParam == "" {
@@ -119,8 +168,7 @@ func (s *Server) handleKMS(
 		}
 		keyID, err = s.store.ResolveKeyID(accountID, keyParam)
 		if err != nil {
-			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-				"Key not found.", readOnly, eventID, verified)
+			writeLookupError(keyParam, "Key not found.")
 			return
 		}
 	default:
@@ -132,8 +180,7 @@ func (s *Server) handleKMS(
 		}
 		keyID, err = s.store.ResolveKeyID(accountID, keyParam)
 		if err != nil {
-			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-				"Key not found.", readOnly, eventID, verified)
+			writeLookupError(keyParam, "Key not found.")
 			return
 		}
 	}
@@ -141,8 +188,7 @@ func (s *Server) handleKMS(
 	if needsKey && keyID != "" {
 		key, err = s.store.GetKey(keyID)
 		if err != nil {
-			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-				"Key not found.", readOnly, eventID, verified)
+			writeLookupError(keyID, "Key not found.")
 			return
 		}
 		keyPolicy = key.KeyPolicy
@@ -440,6 +486,11 @@ func (s *Server) handleKMS(
 		}
 		grantee, _ := params["GranteePrincipal"].(string)
 		retiring, _ := params["RetiringPrincipal"].(string)
+		// Omitted retiring principal is the caller. The grantee can retire
+		// only when the grant lists the RetireGrant operation.
+		if strings.TrimSpace(retiring) == "" && verified != nil {
+			retiring = verified.Principal.ARN()
+		}
 		name, _ := params["Name"].(string)
 		ops := stringSliceParam(params["Operations"])
 		constraints, constrErr := parseKMSGrantConstraints(params["Constraints"])
@@ -533,19 +584,9 @@ func (s *Server) handleKMS(
 				"AliasName is required.", readOnly, eventID, verified)
 			return
 		}
-		targetParam, _ := params["TargetKeyId"].(string)
-		if targetParam == "" {
-			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
-				"TargetKeyId is required.", readOnly, eventID, verified)
-			return
-		}
-		target, resolveErr := s.store.ResolveKeyID(accountID, targetParam)
-		if resolveErr != nil {
-			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-				"Target key not found.", readOnly, eventID, verified)
-			return
-		}
-		if err := s.store.UpdateAlias(accountID, aliasParam, target); err != nil {
+		// The destination key was resolved and authorized above (TargetKeyId is
+		// required there), so retarget the alias at that key.
+		if err := s.store.UpdateAlias(accountID, aliasParam, keyID); err != nil {
 			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
 				"Alias not found.", readOnly, eventID, verified)
 			return
@@ -743,11 +784,21 @@ func (s *Server) handleKMSReEncrypt(
 		sourceKeyID string
 		err         error
 	)
+	// Any resolve failure asks whether the caller could have acted on the key it
+	// named, so a missing key and a denied key answer the same way.
+	denyOrNotFound := func(identifier, kmsAction, message string) {
+		if s.authorizeDataplaneKMS(verified, kmsAction, s.kmsProvisionalARN(accountID, identifier), "", false, nil) {
+			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
+				message, readOnly, eventID, verified)
+			return
+		}
+		s.writeKMSError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+			"User is not authorized to perform "+kmsAction+".", readOnly, eventID, verified)
+	}
 	if strings.TrimSpace(sourceParam) != "" {
 		sourceKeyID, err = s.store.ResolveKeyID(accountID, sourceParam)
 		if err != nil {
-			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-				"Source key not found.", readOnly, eventID, verified)
+			denyOrNotFound(sourceParam, catalog.ActionKMSReEncryptFrom, "Source key not found.")
 			return
 		}
 		if embedded, kidErr := kmssvc.KeyIDFromCiphertext(blob); kidErr == nil && embedded != "" {
@@ -767,29 +818,25 @@ func (s *Server) handleKMSReEncrypt(
 		}
 		sourceKeyID, err = s.store.ResolveKeyID(accountID, embedded)
 		if err != nil {
-			s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-				"Source key not found.", readOnly, eventID, verified)
+			denyOrNotFound(embedded, catalog.ActionKMSReEncryptFrom, "Source key not found.")
 			return
 		}
 	}
 
 	destKeyID, err := s.store.ResolveKeyID(accountID, destParam)
 	if err != nil {
-		s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-			"Destination key not found.", readOnly, eventID, verified)
+		denyOrNotFound(destParam, catalog.ActionKMSReEncryptTo, "Destination key not found.")
 		return
 	}
 
 	sourceKey, err := s.store.GetKey(sourceKeyID)
 	if err != nil || sourceKey.AccountID != accountID {
-		s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-			"Source key not found.", readOnly, eventID, verified)
+		denyOrNotFound(sourceKeyID, catalog.ActionKMSReEncryptFrom, "Source key not found.")
 		return
 	}
 	destKey, err := s.store.GetKey(destKeyID)
 	if err != nil || destKey.AccountID != accountID {
-		s.writeKMSError(w, r, body, requestID, http.StatusBadRequest, "NotFoundException",
-			"Destination key not found.", readOnly, eventID, verified)
+		denyOrNotFound(destKeyID, catalog.ActionKMSReEncryptTo, "Destination key not found.")
 		return
 	}
 
@@ -943,6 +990,22 @@ func (s *Server) writeKMSError(
 		accountID = verified.AccountID
 	}
 	s.auditAPIError(r, requestID, eventID, code, message, readOnly, accessKeyID, accountID, verified != nil)
+}
+
+// kmsProvisionalARN builds the ARN a lookup failure should be authorized
+// against, so a missing key is not distinguishable from a denied one.
+func (s *Server) kmsProvisionalARN(accountID, identifier string) string {
+	id := strings.TrimSpace(identifier)
+	if strings.HasPrefix(id, "arn:aws:kms:") {
+		return id
+	}
+	if strings.HasPrefix(id, "alias/") {
+		return store.AliasARN(store.DefaultKMSRegion, accountID, id)
+	}
+	if id == "" {
+		return "*"
+	}
+	return store.KeyARN(store.DefaultKMSRegion, accountID, id)
 }
 
 func parseKMSTagKeys(v any) []string {

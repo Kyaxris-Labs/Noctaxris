@@ -31,6 +31,8 @@ ECS control-plane APIs use identity `EvaluateFull` on cluster, task-definition, 
 
 `RegisterTaskDefinition` and `RunTask` call `CheckPassRole` for both role ARNs with service principal `ecs-tasks.amazonaws.com`.
 
+Task role credentials are mirrored to the `noctaxris-ecs` IMDS sidecar. Each credential document is pinned to the task's address on that network, and the sidecar refuses to serve a document until the pin exists. A sibling task therefore cannot read another task's credentials, and a task that asks before the pin completes retries rather than reading a document any peer could fetch.
+
 Without `NOCTAXRIS_DOCKER_HOST`, `RunTask` returns compute unavailable.
 
 ## How to verify / CLI smoke

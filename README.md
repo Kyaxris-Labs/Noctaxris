@@ -126,7 +126,7 @@ Open the service matrix for detailed actions and gaps. Full notes and CLI smoke:
     <tr>
       <td>STS</td>
       <td>All 11 actions (lab MFA on GetSessionToken).</td>
-      <td>Out of lab scope: deeper AssumeRoot, DecodeAuthorizationMessage, GetDelegatedAccessToken, and GetWebIdentityToken parity.</td>
+      <td>AssumeRoot accepts a management-account IAM principal into a created member and limits the session to one root-task policy for at most 900 seconds. Out of lab scope: DecodeAuthorizationMessage, GetDelegatedAccessToken, and GetWebIdentityToken parity.</td>
     </tr>
     <tr>
       <td>Organizations</td>
@@ -152,7 +152,7 @@ Open the service matrix for detailed actions and gaps. Full notes and CLI smoke:
     </tr>
     <tr>
       <td>DynamoDB</td>
-      <td>Tables, item CRUD, Query/Scan with up to two lab GSIs and two lab LSIs, BatchGet/BatchWrite, TransactWriteItems/TransactGetItems (same-account Put/Delete/Update SET/REMOVE/ConditionCheck lab subset with ConditionExpression, ClientRequestToken idempotency, stream append on success, soft cap 25), PartiQL ExecuteStatement/BatchExecuteStatement lite (INSERT/SELECT/UPDATE/DELETE; fail closed on JOIN/nested SELECT), table resource policies (same-account or, cross-account and), CMK encryption, TTL configure and lazy expiry. Stream enablement for DynamoDB Streams lab core.</td>
+      <td>Tables, item CRUD, Query/Scan with up to two lab GSIs and two lab LSIs, BatchGet/BatchWrite, TransactWriteItems/TransactGetItems (same-account Put/Delete/Update SET/REMOVE/ConditionCheck lab subset with ConditionExpression, ClientRequestToken idempotency, stream append on success, soft cap 25), PartiQL ExecuteStatement/BatchExecuteStatement lite (INSERT/SELECT/UPDATE/DELETE authorizing <code>dynamodb:PartiQLInsert</code>/<code>PartiQLSelect</code>/<code>PartiQLUpdate</code>/<code>PartiQLDelete</code>; fail closed on JOIN/nested SELECT), table resource policies (same-account or, cross-account and), CMK encryption, TTL configure and lazy expiry. Stream enablement for DynamoDB Streams lab core.</td>
       <td>Out of lab scope: more than two GSIs/LSIs, richer PartiQL, global tables, cross-account / XA transact, live PITR, billing depth.</td>
     </tr>
     <tr>
@@ -381,7 +381,7 @@ Open the service matrix for detailed actions and gaps. Full notes and CLI smoke:
     </tr>
     <tr>
       <td>ECR</td>
-      <td>Create/Describe/DeleteRepository, GetAuthorizationToken, repository policies (same-account or, cross-account and), PutImage/BatchGetImage/ListImages/BatchDeleteImage, Registry V2 on <code>127.0.0.1:4566</code> with token auth (monolithic PUT and chunked PATCH blob uploads), DinD sync on manifest put for ECS and Lambda Image.</td>
+      <td>Create/Describe/DeleteRepository, GetAuthorizationToken, repository policies (same-account or, cross-account and), PutImage/BatchGetImage/ListImages/BatchDeleteImage (PutImage digest checked against the manifest), Registry V2 on <code>127.0.0.1:4566</code> with token auth (monolithic PUT and chunked PATCH blob uploads bound to the opening repository), GetDownloadUrlForLayer with a scoped single-blob token, DinD sync on manifest put for ECS and Lambda Image.</td>
       <td>Out of lab scope: scanning, replication, lifecycle, OCI referrers / multi-arch index depth, public galleries, fully rootless nested engine.</td>
     </tr>
     <tr>
@@ -391,7 +391,7 @@ Open the service matrix for detailed actions and gaps. Full notes and CLI smoke:
     </tr>
     <tr>
       <td>EC2 (lab nested)</td>
-      <td>RunInstances / DescribeInstances / DescribeRegions / DescribeImages / StopInstances / StartInstances / TerminateInstances (Query). Nested keep-alive containers on Internal <code>noctaxris-ec2</code> via DinD TLS (no host <code>docker.sock</code>). UserData decoded and executed once on create (failures logged; RunInstances still succeeds). IMDS lite sidecar on the same network with ExtraHosts for <code>169.254.169.254</code> and <code>AWS_EC2_METADATA_SERVICE_ENDPOINT</code> on port <code>9255</code> (no host publish). Lab AMI map (<code>ami-alpine</code>, <code>ami-amazonlinux2023</code>, <code>ami-ubuntu2204</code>); unknown AMI → alpine allowlist pin. Without engine, instances stay <code>pending</code>. VPC/subnet Create/Delete/Describe; security group CRUD plus Authorize/Revoke Ingress/Egress (persisted metadata only; not enforced on DinD); DescribeNetworkInterfaces (synthetic <code>eni-*</code> for instance private IPs) and CreateNetworkInterface stub. VPC Flow CreateFlowLogs / InjectFlowLogs remain under the same <code>ec2</code> service (see VPC Flow Logs row).</td>
+      <td>RunInstances / DescribeInstances / DescribeRegions / DescribeImages / StopInstances / StartInstances / TerminateInstances (Query). Nested keep-alive containers on Internal <code>noctaxris-ec2</code> via DinD TLS (no host <code>docker.sock</code>). UserData decoded and executed once on create (failures logged; RunInstances still succeeds). IMDS lite sidecar on the same network with ExtraHosts for <code>169.254.169.254</code> and <code>AWS_EC2_METADATA_SERVICE_ENDPOINT</code> on port <code>9255</code> (no host publish). Lab AMI map (<code>ami-alpine</code>, <code>ami-amazonlinux2023</code>, <code>ami-ubuntu2204</code>); unknown AMI → alpine allowlist pin. Catalog <code>imageOwnerId</code> is <code>137112412989</code>. Reservation <code>ownerId</code> is the caller account. Without engine, instances stay <code>pending</code>. VPC/subnet Create/Delete/Describe; security group CRUD plus Authorize/Revoke Ingress/Egress (persisted metadata only; not enforced on DinD); DescribeNetworkInterfaces (synthetic <code>eni-*</code> for instance private IPs) and CreateNetworkInterface stub. VPC Flow CreateFlowLogs / InjectFlowLogs remain under the same <code>ec2</code> service (see VPC Flow Logs row).</td>
       <td>SG/ENI enforcement on nested Docker, SSH, RebootInstances, host port publish / socat.</td>
     </tr>
     <tr>
@@ -540,7 +540,7 @@ Open the service matrix for detailed actions and gaps. Full notes and CLI smoke:
 | API replicas | **One process per data root.** Multi-replica against the same SQLite volume is unsupported and can corrupt state |
 | Credentials | Root keys via env injection |
 | At rest | Secrets and CMK material sealed under the data volume |
-| Authn | SigV4 on AWS API paths except documented open/alternate-auth routes (health, ready, JWKS, federation STS, Function URL NONE, HTTP API NONE, AppSync auth types, optional anonymous S3 GetObject behind `NOCTAXRIS_ALLOW_ANONYMOUS_S3`) |
+| Authn | SigV4 on AWS API paths except documented open/alternate-auth routes (health, ready, JWKS, federation STS, Function URL NONE, HTTP API NONE, AppSync auth types, optional anonymous S3 GetObject behind `NOCTAXRIS_ALLOW_ANONYMOUS_S3`). A credential scope cannot run another service's action, and an explicit identity `Deny` applies to root on the data-plane path |
 | Function egress | Platform deny on `noctaxris-fn` (unlike AWS Lambda default internet) |
 
 ## Architecture

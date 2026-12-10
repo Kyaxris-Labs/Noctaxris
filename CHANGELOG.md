@@ -1,6 +1,84 @@
 # Changelog
 
-## Unreleased
+## 1.10.0
+
+Minor after 1.9.4: credential scope, session policies, and cross-account delivery checks. Docker Hub: `kyaxris/noctaxris` (`1.10.0`, `1.10`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+
+### Authorization and credential scope
+
+- A request signed for `iotdata` or `iot-jobs-data` no longer reaches IoT control-plane actions. `sigv4ServiceMatchesAction` returns true for the `iot` action prefix only when the credential scope is `iot`, with an explicit allowlist for the shadow and retained-message reads that clients sign with a data-plane name (`iot:GetRetainedMessage`, `iot-data:GetThingShadow`, `iot-data:ListNamedShadowsForThing`). Previously any scope with the `iot` prefix matched every `iot:*` action, so data-plane credentials could call `CreateThing` and the rest of the control plane.
+- Root credentials now honor an explicit identity `Deny` on the data-plane OR path. `authz.EvaluateResourceAccess` evaluated identity `Deny` only for non-root principals, so the root short-circuit in `Evaluate` made the same root key deny `s3:ListBucket` through `EvaluateFull` while allowing `s3:GetObject` through the resource path. Identity `Deny` and catalog-unknown condition keys are now evaluated for every principal, and root still short-circuits only the identity `Allow`.
+- Execute-api authentication uses the wall clock. SigV4 verification, JWT verification, and REST usage-plan key consumption on `/http-api/...`, `/restapis/.../_user_request_/...`, and `/ws-api/...` used the lab clock, so `FreezeClock` or `SetClock` could keep expired credentials valid there while the main mux rejected them.
+- `AddRoleToInstanceProfile` requires `iam:PassRole` on the role. Attaching a role to an instance profile hands that role to EC2, so the role ARN is authorized separately from the `iam:AddRoleToInstanceProfile` permission on the profile. A caller without `iam:PassRole` on the role receives `AccessDenied`.
+- `UpdateAssumeRolePolicy` separates a malformed trust document from a missing role. A document that fails validation is `MalformedPolicyDocument` with HTTP 400 instead of `NoSuchEntity`.
+- `TagUser`, `UntagUser`, and `ListUserTags` require `UserName` before authorization runs, so a malformed request is a `ValidationError` and never authorizes against a wildcard resource.
+- DynamoDB PartiQL authorizes the statement's own IAM action. `ExecuteStatement` and `BatchExecuteStatement` previously authorized `dynamodb:ExecuteStatement`, which is not an IAM action, so a `PutItem`-only principal could run PartiQL writes and a policy that denied `dynamodb:PartiQLDelete` had no effect. Statements now authorize `dynamodb:PartiQLInsert`, `dynamodb:PartiQLSelect`, `dynamodb:PartiQLUpdate`, or `dynamodb:PartiQLDelete` by kind.
+- An identity pool provider must pin its audience. A linked user pool provider with an empty `ClientId` previously accepted any token audience, so a token minted for an unrelated app client obtained an identity. The audience check now matches only a stored client id, so an unpinned provider link fails closed instead of accepting any audience.
+
+### Cross-account and cross-service bounds
+
+- A Query or JSON short name runs only for the service that signed it. `CreateUser` signed as `sqs` is `SignatureDoesNotMatch`. `FreezeClock` and `RunInstances` signed for another modelled service stay on that service and do not reach the lab or EC2 handlers. An unimplemented action of the signing service is still `NotImplemented`.
+- Signing aliases that name a different API are gone. `wafv2` does not match `waf`, `appconfig` does not match `appconfigdata`, and `bedrock` does not match `bedrock-runtime`. Same-API aliases stay (`sfn`/`states`, `monitoring`/`cloudwatch`, `email`/`ses`, `macie`/`macie2`, `apigateway` for `apigatewayv2`).
+- IoT data-plane REST admits the data-plane signer for that path. Jobs use `iot-jobs-data`. Shadow, publish, retained-message, and named-shadow reads use `iotdata`, `iot-data`, `data.iot`, or `iotdevicegateway`. `GET /endpoint` requires scope `iot`. A control-plane `iot` signature does not read those data-plane paths.
+- Identity policy elements `NotAction`, `NotResource`, and `NotPrincipal` match. A statement that sets both `Action` and `NotAction` (or both resource elements, or both principal elements) matches nothing. `Principal.Federated` `"*"` matches a federated caller only.
+- Session policy documents intersect. Each document must Allow on its own. `AssumeRole`, `GetFederationToken`, `AssumeRoleWithSAML`, and `AssumeRoleWithWebIdentity` collect the inline `Policy` and `PolicyArns` members. A present session policy constrains a root `GetFederationToken` caller. An omitted federation policy leaves that caller's permissions.
+- A resource in another account is checked against that account's RCP. The check covers the data-plane OR path, KMS, and anonymous S3. The management account stays exempt. A load error denies.
+- Account-level KMS (`CreateKey` and the other calls with no key policy) applies an identity `Deny` before the root Allow short-circuit.
+- Service delivery requires the service principal on the destination resource policy. An Allow for the account `:root` does not authorize EventBridge, SNS, Pipes, or the other callers of that helper.
+- `AssumeRoot` accepts a non-root principal in the management account, with `sts:AssumeRoot`, into an organization member, and only with `TaskPolicyArn.arn` set to one `arn:aws:iam::aws:policy/root-task/` policy. Duration defaults to 900 seconds and cannot exceed 900. The minted member credential is a root session limited to that task policy.
+- `AssumeRoleWithSAML` loads the SAML provider from the role account. A provider ARN in another account is `AccessDenied`.
+- `AttachUserPolicy`, `AttachRolePolicy`, `AttachGroupPolicy`, and the permissions-boundary puts refuse a managed policy whose account is neither the caller nor `aws`.
+- `EnableMFADevice` and `DeactivateMFADevice` authorize `iam:EnableMFADevice` or `iam:DeactivateMFADevice` on the user ARN before the MFA device is loaded.
+- `RetireGrant` keeps the grant when a supplied `KeyId` resolves to a different CMK. The retiring principal can retire the grant. The grantee can retire it when the operations include `RetireGrant`. An omitted `RetiringPrincipal` is the caller.
+- `PutEvents` does not create another account's default bus. A missing bus is authorized, then returned as `AccessDenied` or `NotFound`. Entries keep the bus owner, so two accounts with the same bus name stay separate.
+- A path-style SQS URL whose first segment is a 12-digit account resolves that account on a cache miss.
+- SNS authorizes the named topic ARN before `NotFound`. Secrets Manager tag APIs authorize before the empty-tag validation error. Lambda code loaded from S3 requires `s3:GetObject` on that object.
+- ECR rejects a repository name that escapes the registry tree (`\`, `..`, empty segments, leading or trailing `/`). `BatchDeleteImage` drops the manifest file and blob associations that no remaining image still names.
+- EC2 instance registration and terminate remove the IMDS document for that address before the new document is written, so a failed register does not leave the previous instance's role.
+- REST API Gateway drops `Authorization` on the upstream request when the value is SigV4 (`AWS4-HMAC-SHA256`). Other `Authorization` values are forwarded. The `x-api-key` check still reads the original header.
+- Cognito `GetCredentialsForIdentity` reloads the role trust and requires `cognito-identity.amazonaws.com` with `aud` equal to the pool id, `amr` equal to `authenticated` or `unauthenticated`, and `aws:SourceAccount`.
+- `AssumeRole` `SourceIdentity` requires `sts:SetSourceIdentity` the first time it is set, is stored on the temporary key, and is copied onto later requests. A chained assume that names a different value is `AccessDenied`.
+
+### Existence oracles
+
+A caller without permission now receives the same answer whether a resource exists or not. Each of these APIs previously returned `ResourceNotFoundException` or a not-found code before authorization, which let an unprivileged caller enumerate names.
+
+- KMS key-scoped APIs authorize against a provisional key ARN before reporting `NotFoundException`, covering `DescribeKey`, `Decrypt`, `Encrypt`, and the remaining key-scoped actions. `ReEncrypt` does this for both source and destination keys. `UpdateAlias` authorizes against the destination CMK and its key policy instead of a bare `*`.
+- Secrets Manager value and metadata APIs follow the same order as `DescribeSecret`. A missing secret authorizes on the name ARN, then returns `AccessDeniedException` or `ResourceNotFoundException` as one error.
+- DynamoDB resolves the table before authorization for permission purposes only: a missing table authorizes against the table ARN the caller named, then reports `ResourceNotFoundException` or `AccessDeniedException`.
+- SQS authorizes against the queue ARN from the request before returning `NonExistentQueue`.
+- Lambda function APIs authorize against the function ARN before returning `ResourceNotFoundException`, across `GetFunction`, `Invoke`, the alias and version APIs, the event-invoke-config APIs, tag APIs, and `AddPermission`.
+
+### KMS and Secrets Manager
+
+- `CreateAlias` and `UpdateAlias` reject a target key in another account, so an alias cannot be pointed at a foreign CMK. A bare key id stays resolvable across accounts because key policies grant cross-account use; the handler authorizes against the key ARN and key policy before any crypto runs.
+- `RetireGrant` resolves the grant to its owning key and evaluates that key's policy. When `KeyId` was absent or failed to resolve, authorization fell back to `*` with an empty key policy, so an identity Allow skipped a key-policy Deny on the grant's CMK.
+- The `DefaultKeyPolicy` marshal-failure fallback is fail-closed. It returned a policy naming `Principal {"AWS":"*"}` with `kms:*`, which would have opened a new CMK to every principal; it now returns a fixed root-only document.
+- A Secrets Manager ARN whose account does not match the lookup account resolves to nothing. The name was parsed out of the ARN and looked up under the caller account, so a foreign ARN silently addressed a same-named local secret.
+- `PutBucketLogging` validates `TargetPrefix`. A prefix that cannot produce a valid object key is `InvalidArgument` at configure time instead of silently dropping every access log.
+
+### ECR
+
+- `PutImage` verifies the digest against the manifest body, matching the registry v2 path. The digest was taken from the request without hashing `imageManifest`, so a tag could be bound to content that was never hashed.
+- Repository policy, image put, image batch-get, and image delete mutations use the account from the resolved repository instead of the caller account. A cross-account call authorized on the foreign repository ARN previously wrote to the caller's registry.
+- `GetDownloadUrlForLayer` mints a scoped token instead of a registry credential. The token names one repository and one layer digest, is accepted only for a `GET` or `HEAD` of that exact blob, and cannot be used as an `Authorization: Bearer` credential for `tags/list`, a manifest put, or any other blob.
+- A blob upload session is bound to the account and repository that opened it. Upload ids are global, so a caller authorized on one repository could previously finalize a session another repository started; `PATCH` and finalize `PUT` on a foreign session are now `BLOB_UPLOAD_UNKNOWN`.
+
+### Storage and data plane
+
+- Prefix queries escape `%`, `_`, and the escape character, so a prefix is literal. `ListQueues`, `GetParametersByPath`, `DescribeParameters`, `ListObjectsV2`, `ListMultipartUploads`, and `ListObjectVersions` built `LIKE prefix%` from the request, so `prod%` or `_admin` matched beyond the requested prefix.
+- An anonymous S3 `GetObject` with `versionId` authorizes against that version's canned ACL, not the current object's. A public latest version previously made older private versions readable to an unauthenticated caller who knew the version id.
+- A DynamoDB `ResourceArn` is honored as written, including its account segment. `PutResourcePolicy`, `GetResourcePolicy`, and `DeleteResourcePolicy` stripped the ARN to a bare table name and resolved it in the caller's account, so a foreign ARN addressed a same-named local table.
+
+### Nested compute
+
+- ECS task credentials are denied until the sidecar pins them to the task address. The credential document became readable as soon as it was written, and the peer pin happened after the task started, so any sibling on `noctaxris-ecs` could read it during that window. The sidecar now requires the `.peer` file before serving, so a task that races the pin retries instead.
+
+### Earlier in this release
+
+- EC2 `RunInstances` and `DescribeInstances` set reservation `ownerId` to the caller account. `DescribeImages` prints `imageOwnerId` `137112412989` for the shared catalog, and `imageLocation` uses that account.
+- Generic XML error responses derive their namespace from the service the request targets when `NOCTAXRIS_STRIP_PRODUCT=1`: S3 keeps its documented namespace, other modelled services get their service host, and an unmapped request falls back to a neutral namespace. Product builds keep the branded namespace. With the flag on, a raw error body does not include the product name.
+- `apigateway test-invoke-method` is implemented. The CLI sends it as `POST /restapis/{id}/resources/{rid}/methods/{method}`; the handler runs the method's mock integration without a deployment, returns the `TestInvokeMethodResponse` shape, and touches no stage state: no usage plan is consumed and no invocation is recorded on the data plane. A method with no integration is `NotFoundException`. A non-mock integration is `BadRequestException`.
 
 ## 1.9.4
 

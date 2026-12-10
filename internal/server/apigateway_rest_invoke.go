@@ -13,6 +13,19 @@ import (
 	"github.com/Kyaxris-Labs/Noctaxris/internal/store"
 )
 
+// restForwardHeaders drops a SigV4 Authorization header before it is copied
+// to an integration. A non-SigV4 Authorization value is left in place.
+func restForwardHeaders(h http.Header) http.Header {
+	if h == nil {
+		return http.Header{}
+	}
+	out := h.Clone()
+	if strings.Contains(out.Get("Authorization"), "AWS4-HMAC-SHA256") {
+		out.Del("Authorization")
+	}
+	return out
+}
+
 func isRestAPIInvokePath(path string) bool {
 	path = strings.TrimSuffix(path, "/")
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
@@ -84,7 +97,7 @@ func (s *Server) handleRestAPIInvoke(w http.ResponseWriter, r *http.Request, bod
 		}
 		verified = &authn.Verified{AccountID: accountID, Region: region, Service: "execute-api"}
 	case store.APIGatewayRESTAuthIAM:
-		v, err := authn.Verify(r, body, s.now(), sigv4Skew, s.lookupKey)
+		v, err := authn.Verify(r, body, s.authClock(), sigv4Skew, s.lookupKey)
 		if err != nil {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
@@ -174,6 +187,7 @@ func (s *Server) handleRestAPIInvoke(w http.ResponseWriter, r *http.Request, bod
 		return
 	}
 
+	fwdHeader := restForwardHeaders(r.Header)
 	switch in.Type {
 	case store.APIGatewayRESTIntegrationMock:
 		writeRestAPIMockResponse(w, in)
@@ -184,7 +198,7 @@ func (s *Server) handleRestAPIInvoke(w http.ResponseWriter, r *http.Request, bod
 		if method == "" {
 			method = r.Method
 		}
-		status, respBody, respHeader, ferr := store.FetchAPIGatewayHTTPProxy(r.Context(), method, in.URI, body, r.Header)
+		status, respBody, respHeader, ferr := store.FetchAPIGatewayHTTPProxy(r.Context(), method, in.URI, body, fwdHeader)
 		if ferr != nil {
 			http.Error(w, "HTTP_PROXY fetch failed", http.StatusBadGateway)
 			return
@@ -253,8 +267,8 @@ func (s *Server) handleRestAPIInvoke(w http.ResponseWriter, r *http.Request, bod
 		"resource":                        resource.Path,
 		"path":                            routePath,
 		"httpMethod":                      r.Method,
-		"headers":                         flattenHeaders(r.Header),
-		"multiValueHeaders":               multiValueHeaders(r.Header),
+		"headers":                         flattenHeaders(fwdHeader),
+		"multiValueHeaders":               multiValueHeaders(fwdHeader),
 		"queryStringParameters":           qs,
 		"multiValueQueryStringParameters": multiValueQuery(r.URL.Query()),
 		"pathParameters":                  restPathParameters(resource.Path, routePath),

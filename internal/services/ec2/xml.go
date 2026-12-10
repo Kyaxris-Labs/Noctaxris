@@ -2,6 +2,7 @@ package ec2
 
 import (
 	"encoding/xml"
+	"strings"
 	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris/internal/awsprotocol"
@@ -49,7 +50,8 @@ func toInstanceXML(inst store.EC2Instance) instanceXML {
 }
 
 // RunInstancesXML builds a RunInstances Query response (flat EC2 shape for AWS SDK).
-func RunInstancesXML(instances []store.EC2Instance, requestID string) ([]byte, error) {
+// ownerID is the account that owns the reservation.
+func RunInstancesXML(instances []store.EC2Instance, ownerID, requestID string) ([]byte, error) {
 	type response struct {
 		XMLName       xml.Name `xml:"RunInstancesResponse"`
 		XMLNS         string   `xml:"xmlns,attr"`
@@ -60,7 +62,7 @@ func RunInstancesXML(instances []store.EC2Instance, requestID string) ([]byte, e
 			Item []instanceXML `xml:"item"`
 		} `xml:"instancesSet"`
 	}
-	r := response{XMLNS: ec2XMLNS, RequestID: requestID, ReservationID: "r-lab", OwnerID: "000000000001"}
+	r := response{XMLNS: ec2XMLNS, RequestID: requestID, ReservationID: "r-lab", OwnerID: strings.TrimSpace(ownerID)}
 	if len(instances) > 0 {
 		r.ReservationID = "r-" + instances[0].InstanceID
 	}
@@ -164,7 +166,8 @@ func DescribeRegionsXML(regions []Region, requestID string) ([]byte, error) {
 }
 
 // DescribeInstancesXML builds a DescribeInstances Query response.
-func DescribeInstancesXML(instances []store.EC2Instance, requestID string) ([]byte, error) {
+// ownerID is the account that owns the reservation.
+func DescribeInstancesXML(instances []store.EC2Instance, ownerID, requestID string) ([]byte, error) {
 	type reservation struct {
 		ReservationID string `xml:"reservationId"`
 		OwnerID       string `xml:"ownerId"`
@@ -184,7 +187,7 @@ func DescribeInstancesXML(instances []store.EC2Instance, requestID string) ([]by
 	if len(instances) == 0 {
 		return xml.Marshal(r)
 	}
-	res := reservation{ReservationID: "r-lab", OwnerID: "000000000001"}
+	res := reservation{ReservationID: "r-lab", OwnerID: strings.TrimSpace(ownerID)}
 	for _, inst := range instances {
 		res.InstancesSet.Item = append(res.InstancesSet.Item, toInstanceXML(inst))
 	}

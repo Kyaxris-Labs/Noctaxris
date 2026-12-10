@@ -140,8 +140,8 @@ func DefaultKeyPolicy(accountID, creatorPrincipalARN string) string {
 	}
 	raw, err := json.Marshal(doc)
 	if err != nil {
-		// Static structure; marshal failure is a programming error.
-		return `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"kms:*","Resource":"*"}]}`
+		// Static structure; marshal failure is a programming error. Fail closed.
+		return `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::000000000000:root"},"Action":"kms:*","Resource":"*"}]}`
 	}
 	return string(raw)
 }
@@ -463,10 +463,14 @@ func (s *Store) CreateAlias(accountID, aliasName, targetKeyID string) error {
 	if !strings.HasPrefix(aliasName, "alias/") || aliasName == "alias/" {
 		return fmt.Errorf("create alias: invalid alias name %q", aliasName)
 	}
-	if _, err := s.GetKey(targetKeyID); err != nil {
+	target, err := s.GetKey(targetKeyID)
+	if err != nil {
 		return fmt.Errorf("create alias: target key: %w", err)
 	}
-	_, err := s.db.Exec(
+	if strings.TrimSpace(target.AccountID) != strings.TrimSpace(accountID) {
+		return fmt.Errorf("create alias: target key: %w", sql.ErrNoRows)
+	}
+	_, err = s.db.Exec(
 		`INSERT INTO kms_aliases (alias_name, account_id, target_key_id) VALUES (?, ?, ?)`,
 		aliasName, accountID, targetKeyID,
 	)
@@ -528,8 +532,12 @@ func (s *Store) DeleteAlias(accountID, aliasName string) error {
 // UpdateAlias retargets an existing alias.
 func (s *Store) UpdateAlias(accountID, aliasName, targetKeyID string) error {
 	aliasName = normalizeAliasName(aliasName)
-	if _, err := s.GetKey(targetKeyID); err != nil {
+	target, err := s.GetKey(targetKeyID)
+	if err != nil {
 		return fmt.Errorf("update alias: target key: %w", err)
+	}
+	if strings.TrimSpace(target.AccountID) != strings.TrimSpace(accountID) {
+		return fmt.Errorf("update alias: target key: %w", sql.ErrNoRows)
 	}
 	res, err := s.db.Exec(
 		`UPDATE kms_aliases SET target_key_id = ? WHERE account_id = ? AND alias_name = ?`,
@@ -587,6 +595,9 @@ func (s *Store) ResolveKeyID(accountID, keyIdOrAliasOrArn string) (string, error
 		return s.resolveAlias(accountID, id)
 	}
 
+	// A bare key id stays resolvable across accounts: KMS key policies grant
+	// cross-account use, and the caller is authorized against the key ARN and
+	// its key policy before any decrypt or encrypt runs.
 	if _, err := s.GetKey(id); err != nil {
 		return "", err
 	}
@@ -914,10 +925,10 @@ type grantScanner interface {
 
 func scanGrant(row grantScanner) (Grant, error) {
 	var (
-		g          Grant
-		retiring   sql.NullString
-		name       sql.NullString
-		opsRaw     string
+		g           Grant
+		retiring    sql.NullString
+		name        sql.NullString
+		opsRaw      string
 		constraints string
 	)
 	if err := row.Scan(&g.GrantID, &g.KeyID, &g.AccountID, &g.GranteePrincipal, &retiring, &opsRaw, &name, &constraints); err != nil {
@@ -943,24 +954,48 @@ func scanGrant(row grantScanner) (Grant, error) {
 	return g, nil
 }
 
-// RetireGrant removes a grant when the caller is the retiring or grantee principal.
+// GrantKeyID returns the CMK a grant belongs to, so authorization can be
+// evaluated against that key's policy rather than a bare wildcard.
+func (s *Store) GrantKeyID(grantID string) (string, error) {
+	grantID = strings.TrimSpace(grantID)
+	if grantID == "" {
+		return "", sql.ErrNoRows
+	}
+	var keyID string
+	if err := s.db.QueryRow(`SELECT key_id FROM kms_grants WHERE grant_id = ?`, grantID).Scan(&keyID); err != nil {
+		return "", err
+	}
+	return keyID, nil
+}
+
+// RetireGrant removes a grant when the caller is the retiring principal, or
+// the grantee and the grant operations include RetireGrant.
 func (s *Store) RetireGrant(grantID, callerARN string) error {
 	var grantee, retiring sql.NullString
+	var opsRaw string
 	err := s.db.QueryRow(
-		`SELECT grantee_principal, retiring_principal FROM kms_grants WHERE grant_id = ?`,
+		`SELECT grantee_principal, retiring_principal, operations FROM kms_grants WHERE grant_id = ?`,
 		grantID,
-	).Scan(&grantee, &retiring)
+	).Scan(&grantee, &retiring, &opsRaw)
 	if err != nil {
 		return err
 	}
-	ok := grantee.Valid && grantee.String == callerARN
 	if retiring.Valid && retiring.String == callerARN {
-		ok = true
+		return s.deleteGrant(grantID)
 	}
-	if !ok {
+	if !grantee.Valid || grantee.String != callerARN {
 		return fmt.Errorf("retire grant %s: caller not authorized to retire", grantID)
 	}
-	return s.deleteGrant(grantID)
+	var ops []string
+	if err := json.Unmarshal([]byte(opsRaw), &ops); err != nil {
+		return fmt.Errorf("retire grant %s: operations: %w", grantID, err)
+	}
+	for _, op := range ops {
+		if strings.EqualFold(op, "RetireGrant") {
+			return s.deleteGrant(grantID)
+		}
+	}
+	return fmt.Errorf("retire grant %s: grant does not allow RetireGrant", grantID)
 }
 
 // RevokeGrant removes a grant by id (key owner path). Prefer RevokeGrantOnKey.

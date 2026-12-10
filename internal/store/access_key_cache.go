@@ -69,16 +69,17 @@ func (s *Store) loadAccessKeyRecordUncached(accessKeyID string) (AccessKey, erro
 		status                 sql.NullString
 		sessionPolicy          sql.NullString
 		federatedUser          sql.NullString
+		sourceIdentity         sql.NullString
 		mfaAuthenticated       int
 		mfaAuthenticatedAt     sql.NullString
 	)
 	err := s.db.QueryRow(
 		`SELECT account_id, secret_ciphertext, is_root,
 		        session_token_ciphertext, role_arn, session_name, expires_at, user_name, status,
-		        session_policy, federated_user, mfa_authenticated, mfa_authenticated_at
+		        session_policy, federated_user, source_identity, mfa_authenticated, mfa_authenticated_at
 		 FROM access_keys WHERE access_key_id = ?`,
 		accessKeyID,
-	).Scan(&accountID, &ciphertext, &rootFlag, &sessionTokenCiphertext, &roleARN, &sessionName, &expiresAt, &userName, &status, &sessionPolicy, &federatedUser, &mfaAuthenticated, &mfaAuthenticatedAt)
+	).Scan(&accountID, &ciphertext, &rootFlag, &sessionTokenCiphertext, &roleARN, &sessionName, &expiresAt, &userName, &status, &sessionPolicy, &federatedUser, &sourceIdentity, &mfaAuthenticated, &mfaAuthenticatedAt)
 	if err != nil {
 		return AccessKey{}, err
 	}
@@ -105,6 +106,9 @@ func (s *Store) loadAccessKeyRecordUncached(accessKeyID string) (AccessKey, erro
 	}
 	if federatedUser.Valid {
 		ak.FederatedUser = federatedUser.String
+	}
+	if sourceIdentity.Valid {
+		ak.SourceIdentity = sourceIdentity.String
 	}
 	if len(sessionTokenCiphertext) > 0 {
 		tokenPlain, err := Unseal(s.master, sessionTokenCiphertext)

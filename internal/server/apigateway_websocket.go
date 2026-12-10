@@ -103,7 +103,7 @@ func (s *Server) handleWebSocketAPILabInvoke(w http.ResponseWriter, r *http.Requ
 		}
 		verified = &authn.Verified{AccountID: accountID, Region: region, Service: "execute-api"}
 	case store.APIGatewayAuthIAM:
-		v, err := authn.Verify(r, body, s.now(), sigv4Skew, s.lookupKey)
+		v, err := authn.Verify(r, body, s.authClock(), sigv4Skew, s.lookupKey)
 		if err != nil {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
@@ -241,7 +241,7 @@ func (s *Server) handleAPIGatewayConnections(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	verified, err := authn.Verify(r, body, s.now(), sigv4Skew, s.lookupKey)
+	verified, err := authn.Verify(r, body, s.authClock(), sigv4Skew, s.lookupKey)
 	if err != nil {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return

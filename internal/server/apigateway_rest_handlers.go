@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -47,6 +48,8 @@ func (s *Server) handleAPIGatewayREST(
 		s.apigwRESTPutIntegration(w, r, body, requestID, eventID, verified, readOnly, params)
 	case catalog.ActionAPIGatewayGetIntegration:
 		s.apigwRESTGetIntegration(w, r, body, requestID, eventID, verified, readOnly, params)
+	case catalog.ActionAPIGatewayTestInvokeMethod:
+		s.apigwRESTTestInvokeMethod(w, r, body, requestID, eventID, verified, readOnly, params)
 	case catalog.ActionAPIGatewayCreateDeployment:
 		s.apigwRESTCreateDeployment(w, r, body, requestID, eventID, verified, readOnly, params)
 	case catalog.ActionAPIGatewayCreateStage:
@@ -260,6 +263,13 @@ func resolveAPIGatewayREST(r *http.Request, body []byte) (action string, outBody
 		if len(parts) == 4 && parts[2] == "resources" {
 			body = injectJSONStringField(body, "restApiId", parts[1])
 			return catalog.ActionAPIGatewayCreateResource, injectJSONStringField(body, "parentId", parts[3])
+		}
+		if len(parts) == 6 && parts[2] == "resources" && parts[4] == "methods" {
+			// POST on a method resource is TestInvokeMethod: the CLI sends it
+			// without a test-invoke suffix.
+			body = injectJSONStringField(body, "restApiId", parts[1])
+			body = injectJSONStringField(body, "resourceId", parts[3])
+			return catalog.ActionAPIGatewayTestInvokeMethod, injectJSONStringField(body, "pathHttpMethod", parts[5])
 		}
 	case http.MethodGet:
 		if len(parts) == 1 {
@@ -811,6 +821,70 @@ func (s *Server) apigwRESTGetIntegration(
 	payload, _ := apigw.IntegrationJSON(in)
 	s.writeAPIGatewayOK(w, payload)
 	s.writeSuccessAudit(r, requestID, eventID, verified, apiGatewayEventSource, "GetIntegration", readOnly)
+}
+
+// apigwRESTTestInvokeMethod executes a method's mock integration without a
+// deployment. The request never touches stage state: no usage plan is
+// consumed and no data-plane route is recorded.
+func (s *Server) apigwRESTTestInvokeMethod(
+	w http.ResponseWriter, r *http.Request, body []byte, requestID, eventID string,
+	verified *authn.Verified, readOnly bool, params map[string]any,
+) {
+	apiID := paramString(params, "restApiId", "RestApiId")
+	resourceID := paramString(params, "resourceId", "ResourceId")
+	httpMethod := restResourceHTTPMethod(params)
+	if !s.authorize(verified, catalog.ActionAPIGatewayTestInvokeMethod, "*") {
+		s.writeAPIGatewayError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+			"User is not authorized to perform apigateway:TestInvokeMethod.", readOnly, eventID, verified)
+		return
+	}
+	method, err := s.store.GetRestMethod(verified.AccountID, apiID, resourceID, httpMethod)
+	if errors.Is(err, store.ErrAPIGatewayNotFound) {
+		s.writeAPIGatewayError(w, r, body, requestID, http.StatusNotFound, "NotFoundException",
+			"Invalid Method identifier specified", readOnly, eventID, verified)
+		return
+	}
+	if err != nil {
+		s.writeAPIGatewayError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to get method.", readOnly, eventID, verified)
+		return
+	}
+	in, err := s.store.GetRestIntegration(verified.AccountID, apiID, resourceID, method.HTTPMethod)
+	if errors.Is(err, store.ErrAPIGatewayNotFound) {
+		s.writeAPIGatewayError(w, r, body, requestID, http.StatusNotFound, "NotFoundException",
+			"Invalid Integration identifier specified", readOnly, eventID, verified)
+		return
+	}
+	if err != nil {
+		s.writeAPIGatewayError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to get integration.", readOnly, eventID, verified)
+		return
+	}
+	if in.Type != store.APIGatewayRESTIntegrationMock {
+		s.writeAPIGatewayError(w, r, body, requestID, http.StatusBadRequest, "BadRequestException",
+			"Only mock integrations can be tested without a deployment.", readOnly, eventID, verified)
+		return
+	}
+	responseBody := `{"message":"OK"}`
+	if tpl, ok := in.RequestTemplates["application/json"]; ok && strings.TrimSpace(tpl) != "" {
+		responseBody = tpl
+	}
+	statusCode := http.StatusOK
+	doc := map[string]any{
+		"contentType": "application/json",
+		"headers":     map[string]string{},
+		"body":        responseBody,
+		"log":         []string{},
+		"statusCode":  statusCode,
+	}
+	payload, err := json.Marshal(doc)
+	if err != nil {
+		s.writeAPIGatewayError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
+			"Unable to render the test invocation.", readOnly, eventID, verified)
+		return
+	}
+	s.writeAPIGatewayOK(w, payload)
+	s.writeSuccessAudit(r, requestID, eventID, verified, apiGatewayEventSource, "TestInvokeMethod", readOnly)
 }
 
 func (s *Server) apigwRESTCreateDeployment(

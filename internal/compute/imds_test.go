@@ -322,6 +322,8 @@ func TestECSIMDSHandlerPythonRejectsDirectoryListing(t *testing.T) {
 	})
 
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	// Wait for the sidecar to answer at all; the first answers must deny the
+	// credential because no peer file pins it yet.
 	deadline := time.Now().Add(8 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
@@ -329,7 +331,7 @@ func TestECSIMDSHandlerPythonRejectsDirectoryListing(t *testing.T) {
 		if err == nil {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
+			if resp.StatusCode == http.StatusNotFound {
 				lastErr = nil
 				break
 			}
@@ -340,7 +342,7 @@ func TestECSIMDSHandlerPythonRejectsDirectoryListing(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	if lastErr != nil {
-		t.Fatalf("handler never served exact UUID: %v", lastErr)
+		t.Fatalf("sidecar must deny an unpinned credential: %v", lastErr)
 	}
 
 	listing, err := http.Get(base + "/v2/credentials/")
@@ -376,17 +378,16 @@ func TestECSIMDSHandlerPythonRejectsDirectoryListing(t *testing.T) {
 		t.Fatalf("GET missing UUID status=%d want 404", missing.StatusCode)
 	}
 
-	got, err := http.Get(base + "/v2/credentials/" + id)
+	// No peer file yet: the credential must still be denied, because an unpinned
+	// document would be readable by any sibling task on the network.
+	unpinned, err := http.Get(base + "/v2/credentials/" + id)
 	if err != nil {
 		t.Fatalf("GET exact: %v", err)
 	}
-	payload, _ := io.ReadAll(got.Body)
-	_ = got.Body.Close()
-	if got.StatusCode != http.StatusOK {
-		t.Fatalf("GET exact UUID status=%d", got.StatusCode)
-	}
-	if !strings.Contains(string(payload), "ASIA1") {
-		t.Fatalf("exact GET body=%s", payload)
+	_, _ = io.Copy(io.Discard, unpinned.Body)
+	_ = unpinned.Body.Close()
+	if unpinned.StatusCode != http.StatusNotFound {
+		t.Fatalf("unpinned credential status=%d want 404", unpinned.StatusCode)
 	}
 
 	// Peer file present but mismatched: deny. Matching 127.0.0.1: allow.

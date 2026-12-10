@@ -63,11 +63,23 @@ func sigv4ServiceMatchesAction(verifiedService, action string) bool {
 	case "iot-jobs-data":
 		return got == "iotjobsdata"
 	case "iot":
-		return strings.HasPrefix(got, "iot")
+		// Control-plane IoT is `iot`. A few shadow/retained read actions carry an
+		// iot:* IAM action but are signed with a data-plane name by clients.
+		// Those are listed explicitly; no other prefix match is allowed.
+		if got == "iot" {
+			return true
+		}
+		if got == "iotdata" || got == "iot-data" {
+			switch action {
+			case "iot:GetRetainedMessage",
+				"iot-data:GetThingShadow",
+				"iot-data:ListNamedShadowsForThing":
+				return true
+			}
+		}
+		return false
 	case "states":
 		return got == "sfn"
-	case "wafv2":
-		return got == "waf"
 	case "cloudwatch":
 		return got == "monitoring"
 	case "es":
@@ -78,14 +90,6 @@ func sigv4ServiceMatchesAction(verifiedService, action string) bool {
 		return got == "msk"
 	case "macie2":
 		return got == "macie"
-	case "appconfig":
-		return got == "appconfigdata"
-	case "appconfigdata":
-		return got == "appconfig"
-	case "bedrock":
-		return got == "bedrock-runtime"
-	case "bedrock-runtime":
-		return got == "bedrock"
 	case "cloudcontrol":
 		return got == "cloudcontrolapi"
 	case "cloudcontrolapi":
@@ -256,7 +260,31 @@ func queryShortNameMatchesService(verifiedService, shortAction string) bool {
 	if !strings.Contains(mapped, ":") {
 		return false
 	}
-	return sigv4ServiceMatchesAction(verifiedService, mapped)
+	// A catalog action has to belong to the signing service. API names that
+	// are not IAM action strings (ReEncrypt, an unimplemented call) stay with
+	// the service that stamped them. The action switch still refuses a short
+	// name whose catalog owner is a different service.
+	if catalog.KnownAction(mapped) {
+		return sigv4ServiceMatchesAction(verifiedService, mapped)
+	}
+	return true
+}
+
+// foreignCatalogShortName reports a Query/JSON short name that the catalog
+// assigns to some service other than the one that signed the request.
+// Shared short names (CreatePolicy on organizations, for example) are not
+// foreign: the caller checks querySharedShortNameAllows first.
+func foreignCatalogShortName(verifiedService, shortAction string) bool {
+	owners := catalog.ShortNameOwners(shortAction)
+	if len(owners) == 0 {
+		return false
+	}
+	for _, owner := range owners {
+		if sigv4ServiceMatchesAction(verifiedService, owner+":"+shortAction) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) rejectSigV4ServiceMismatch(

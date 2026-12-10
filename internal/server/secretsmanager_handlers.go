@@ -188,6 +188,7 @@ func (s *Server) secretMetaOrErr(
 	verified *authn.Verified,
 	readOnly bool,
 	secretID string,
+	action string,
 ) (store.Secret, string, bool) {
 	if strings.TrimSpace(secretID) == "" {
 		s.writeSecretsError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
@@ -200,6 +201,13 @@ func (s *Server) secretMetaOrErr(
 	}
 	sec, err := s.store.DescribeSecret(accountID, secretID)
 	if errors.Is(err, store.ErrSecretNotFound) {
+		// Authorize on the named secret before reporting it missing, so a
+		// missing secret and a denied secret answer the same way.
+		if !s.authorizeSecretsManager(verified, action, s.secretsNameARN(verified, secretID), "") {
+			s.writeSecretsError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+				"User is not authorized to perform "+action+".", readOnly, eventID, verified)
+			return store.Secret{}, "", false
+		}
 		s.writeSecretsError(w, r, body, requestID, http.StatusBadRequest, "ResourceNotFoundException",
 			"Secrets Manager can't find the specified secret.", readOnly, eventID, verified)
 		return store.Secret{}, "", false
@@ -332,7 +340,7 @@ func (s *Server) secretsGetSecretValue(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsGetSecretValue)
 	if !ok {
 		return
 	}
@@ -407,7 +415,7 @@ func (s *Server) secretsPutSecretValue(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsPutSecretValue)
 	if !ok {
 		return
 	}
@@ -483,7 +491,7 @@ func (s *Server) secretsDeleteSecret(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsDeleteSecret)
 	if !ok {
 		return
 	}
@@ -537,7 +545,7 @@ func (s *Server) secretsRestoreSecret(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsRestoreSecret)
 	if !ok {
 		return
 	}
@@ -589,7 +597,7 @@ func (s *Server) secretsRotateSecret(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsRotateSecret)
 	if !ok {
 		return
 	}
@@ -827,7 +835,7 @@ func (s *Server) secretsUpdateSecretVersionStage(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsUpdateSecretVersionStage)
 	if !ok {
 		return
 	}
@@ -1003,7 +1011,7 @@ func (s *Server) secretsPutResourcePolicy(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsPutResourcePolicy)
 	if !ok {
 		return
 	}
@@ -1054,7 +1062,7 @@ func (s *Server) secretsGetResourcePolicy(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsGetResourcePolicy)
 	if !ok {
 		return
 	}
@@ -1108,7 +1116,7 @@ func (s *Server) secretsDeleteResourcePolicy(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsDeleteResourcePolicy)
 	if !ok {
 		return
 	}
@@ -1147,7 +1155,7 @@ func (s *Server) secretsListTagsForResource(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsListTagsForResource)
 	if !ok {
 		return
 	}
@@ -1182,19 +1190,19 @@ func (s *Server) secretsTagResource(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsTagResource)
 	if !ok {
+		return
+	}
+	if !s.authorizeSecretsManager(verified, catalog.ActionSecretsTagResource, meta.ARN, meta.ResourcePolicy) {
+		s.writeSecretsError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+			"User is not authorized to perform secretsmanager:TagResource.", readOnly, eventID, verified)
 		return
 	}
 	tags := parseKeyValueTags(params["Tags"])
 	if len(tags) == 0 {
 		s.writeSecretsError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
 			"Tags is required.", readOnly, eventID, verified)
-		return
-	}
-	if !s.authorizeSecretsManager(verified, catalog.ActionSecretsTagResource, meta.ARN, meta.ResourcePolicy) {
-		s.writeSecretsError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
-			"User is not authorized to perform secretsmanager:TagResource.", readOnly, eventID, verified)
 		return
 	}
 	if _, err := s.store.TagResources(secretAccountID, []string{meta.ARN}, tags); err != nil {
@@ -1222,19 +1230,19 @@ func (s *Server) secretsUntagResource(
 	params map[string]any,
 ) {
 	secretID := secretsSecretID(params)
-	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID)
+	meta, secretAccountID, ok := s.secretMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, secretID, catalog.ActionSecretsUntagResource)
 	if !ok {
+		return
+	}
+	if !s.authorizeSecretsManager(verified, catalog.ActionSecretsUntagResource, meta.ARN, meta.ResourcePolicy) {
+		s.writeSecretsError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+			"User is not authorized to perform secretsmanager:UntagResource.", readOnly, eventID, verified)
 		return
 	}
 	keys := stringSliceParam(params["TagKeys"])
 	if len(keys) == 0 {
 		s.writeSecretsError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
 			"TagKeys is required.", readOnly, eventID, verified)
-		return
-	}
-	if !s.authorizeSecretsManager(verified, catalog.ActionSecretsUntagResource, meta.ARN, meta.ResourcePolicy) {
-		s.writeSecretsError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
-			"User is not authorized to perform secretsmanager:UntagResource.", readOnly, eventID, verified)
 		return
 	}
 	if _, err := s.store.UntagResources(secretAccountID, []string{meta.ARN}, keys); err != nil {

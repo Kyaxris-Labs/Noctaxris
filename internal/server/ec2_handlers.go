@@ -177,7 +177,7 @@ func (s *Server) ec2RunInstances(
 		}
 	}
 
-	payload, err := ec2svc.RunInstancesXML(instances, requestID)
+	payload, err := ec2svc.RunInstancesXML(instances, verified.AccountID, requestID)
 	if err != nil {
 		s.writeEC2Error(w, r, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to build response.", readOnly, eventID, verified)
@@ -315,7 +315,7 @@ func (s *Server) ec2DescribeInstances(
 			"Unable to describe instances.", readOnly, eventID, verified)
 		return
 	}
-	payload, err := ec2svc.DescribeInstancesXML(list, requestID)
+	payload, err := ec2svc.DescribeInstancesXML(list, verified.AccountID, requestID)
 	if err != nil {
 		s.writeEC2Error(w, r, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to build response.", readOnly, eventID, verified)

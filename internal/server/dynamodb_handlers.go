@@ -178,6 +178,7 @@ func (s *Server) dynamoTableOrErr(
 	verified *authn.Verified,
 	readOnly bool,
 	tableName string,
+	actions ...string,
 ) (store.DynamoTable, bool) {
 	if strings.TrimSpace(tableName) == "" {
 		s.writeDynamoError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
@@ -192,6 +193,25 @@ func (s *Server) dynamoTableOrErr(
 	}
 	table, err := s.store.GetTable(accountID, name)
 	if errors.Is(err, store.ErrNoSuchTable) {
+		// Authorize against the table ARN the caller named before reporting that
+		// the table is missing, so a missing table and a denied table answer
+		// alike for a caller with no permission.
+		allowed := false
+		arn := store.TableARN(accountID, verified.Region, name)
+		for _, action := range actions {
+			if action == "" {
+				continue
+			}
+			if s.authorizeDynamoDB(verified, action, arn, "") {
+				allowed = true
+				break
+			}
+		}
+		if len(actions) > 0 && !allowed {
+			s.writeDynamoError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+				"User is not authorized to perform "+actions[0]+".", readOnly, eventID, verified)
+			return store.DynamoTable{}, false
+		}
 		s.writeDynamoError(w, r, body, requestID, http.StatusBadRequest, "ResourceNotFoundException",
 			"Requested resource not found.", readOnly, eventID, verified)
 		return store.DynamoTable{}, false
@@ -462,7 +482,7 @@ func (s *Server) dynamoDescribeTable(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBDescribeTable)
 	if !ok {
 		return
 	}
@@ -491,7 +511,7 @@ func (s *Server) dynamoDeleteTable(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBDeleteTable)
 	if !ok {
 		return
 	}
@@ -531,7 +551,7 @@ func (s *Server) dynamoUpdateTable(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBUpdateTable)
 	if !ok {
 		return
 	}
@@ -693,7 +713,7 @@ func (s *Server) dynamoUpdateTimeToLive(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBUpdateTimeToLive)
 	if !ok {
 		return
 	}
@@ -746,7 +766,7 @@ func (s *Server) dynamoDescribeTimeToLive(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBDescribeTimeToLive)
 	if !ok {
 		return
 	}
@@ -775,7 +795,7 @@ func (s *Server) dynamoDescribeContinuousBackups(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBDescribeContinuousBackups)
 	if !ok {
 		return
 	}
@@ -794,6 +814,9 @@ func (s *Server) dynamoDescribeContinuousBackups(
 	s.writeSuccessAudit(r, requestID, eventID, verified, dynamoEventSource, "DescribeContinuousBackups", readOnly)
 }
 
+// dynamoTableFromResourceArn resolves the table named by ResourceArn. The ARN
+// is passed through unchanged so its account segment is honored rather than
+// being collapsed onto the caller's account.
 func (s *Server) dynamoTableFromResourceArn(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -802,6 +825,7 @@ func (s *Server) dynamoTableFromResourceArn(
 	verified *authn.Verified,
 	readOnly bool,
 	params map[string]any,
+	actions ...string,
 ) (store.DynamoTable, bool) {
 	resourceArn, _ := params["ResourceArn"].(string)
 	if strings.TrimSpace(resourceArn) == "" {
@@ -809,11 +833,7 @@ func (s *Server) dynamoTableFromResourceArn(
 			"ResourceArn is required.", readOnly, eventID, verified)
 		return store.DynamoTable{}, false
 	}
-	tableName := resourceArn
-	if strings.Contains(tableName, ":table/") {
-		tableName = tableName[strings.LastIndex(tableName, "/")+1:]
-	}
-	return s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	return s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, resourceArn, actions...)
 }
 
 func (s *Server) dynamoListTagsOfResource(
@@ -825,7 +845,7 @@ func (s *Server) dynamoListTagsOfResource(
 	readOnly bool,
 	params map[string]any,
 ) {
-	table, ok := s.dynamoTableFromResourceArn(w, r, body, requestID, eventID, verified, readOnly, params)
+	table, ok := s.dynamoTableFromResourceArn(w, r, body, requestID, eventID, verified, readOnly, params, catalog.ActionDynamoDBListTagsOfResource)
 	if !ok {
 		return
 	}
@@ -859,7 +879,7 @@ func (s *Server) dynamoTagResource(
 	readOnly bool,
 	params map[string]any,
 ) {
-	table, ok := s.dynamoTableFromResourceArn(w, r, body, requestID, eventID, verified, readOnly, params)
+	table, ok := s.dynamoTableFromResourceArn(w, r, body, requestID, eventID, verified, readOnly, params, catalog.ActionDynamoDBTagResource)
 	if !ok {
 		return
 	}
@@ -898,7 +918,7 @@ func (s *Server) dynamoUntagResource(
 	readOnly bool,
 	params map[string]any,
 ) {
-	table, ok := s.dynamoTableFromResourceArn(w, r, body, requestID, eventID, verified, readOnly, params)
+	table, ok := s.dynamoTableFromResourceArn(w, r, body, requestID, eventID, verified, readOnly, params, catalog.ActionDynamoDBUntagResource)
 	if !ok {
 		return
 	}
@@ -938,7 +958,7 @@ func (s *Server) dynamoPutItem(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBPutItem)
 	if !ok {
 		return
 	}
@@ -988,7 +1008,7 @@ func (s *Server) dynamoGetItem(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBGetItem)
 	if !ok {
 		return
 	}
@@ -1027,7 +1047,7 @@ func (s *Server) dynamoDeleteItem(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBDeleteItem)
 	if !ok {
 		return
 	}
@@ -1090,7 +1110,7 @@ func (s *Server) dynamoUpdateItem(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBUpdateItem)
 	if !ok {
 		return
 	}
@@ -1148,7 +1168,7 @@ func (s *Server) dynamoQuery(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBQuery)
 	if !ok {
 		return
 	}
@@ -1257,7 +1277,7 @@ func (s *Server) dynamoScan(
 	params map[string]any,
 ) {
 	tableName, _ := params["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBScan)
 	if !ok {
 		return
 	}
@@ -1329,7 +1349,7 @@ func (s *Server) dynamoBatchGetItem(
 				"Invalid RequestItems entry.", readOnly, eventID, verified)
 			return
 		}
-		table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+		table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBBatchGetItem)
 		if !ok {
 			return
 		}
@@ -1407,7 +1427,7 @@ func (s *Server) dynamoBatchWriteItem(
 				"Invalid RequestItems entry.", readOnly, eventID, verified)
 			return
 		}
-		table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+		table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBBatchWriteItem)
 		if !ok {
 			return
 		}
@@ -1620,7 +1640,7 @@ func (s *Server) dynamoTransactGetItems(
 			return
 		}
 		tableName, _ := get["TableName"].(string)
-		table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+		table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBGetItem)
 		if !ok {
 			return
 		}
@@ -1728,7 +1748,7 @@ func (s *Server) dynamoBuildTransactPut(
 	put map[string]any,
 ) (store.TransactWriteAction, bool) {
 	tableName, _ := put["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBPutItem)
 	if !ok {
 		return store.TransactWriteAction{}, false
 	}
@@ -1811,7 +1831,7 @@ func (s *Server) dynamoBuildTransactDelete(
 	del map[string]any,
 ) (store.TransactWriteAction, bool) {
 	tableName, _ := del["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBDeleteItem)
 	if !ok {
 		return store.TransactWriteAction{}, false
 	}
@@ -1860,7 +1880,7 @@ func (s *Server) dynamoBuildTransactUpdate(
 	upd map[string]any,
 ) (store.TransactWriteAction, bool) {
 	tableName, _ := upd["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBUpdateItem)
 	if !ok {
 		return store.TransactWriteAction{}, false
 	}
@@ -1922,7 +1942,7 @@ func (s *Server) dynamoBuildTransactConditionCheck(
 	check map[string]any,
 ) (store.TransactWriteAction, bool) {
 	tableName, _ := check["TableName"].(string)
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBConditionCheckItem)
 	if !ok {
 		return store.TransactWriteAction{}, false
 	}
@@ -2015,11 +2035,9 @@ func (s *Server) dynamoPutResourcePolicy(
 	if tableName == "" {
 		tableName, _ = params["TableName"].(string)
 	}
-	// ResourceArn may be a full ARN; extract table name when needed.
-	if strings.Contains(tableName, ":table/") {
-		tableName = tableName[strings.LastIndex(tableName, "/")+1:]
-	}
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	// ResourceArn is passed through unchanged so its account segment is
+	// honored; dynamoTableOrErr parses full table ARNs.
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBPutResourcePolicy)
 	if !ok {
 		return
 	}
@@ -2062,10 +2080,7 @@ func (s *Server) dynamoGetResourcePolicy(
 	if tableName == "" {
 		tableName, _ = params["TableName"].(string)
 	}
-	if strings.Contains(tableName, ":table/") {
-		tableName = tableName[strings.LastIndex(tableName, "/")+1:]
-	}
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBGetResourcePolicy)
 	if !ok {
 		return
 	}
@@ -2108,10 +2123,7 @@ func (s *Server) dynamoDeleteResourcePolicy(
 	if tableName == "" {
 		tableName, _ = params["TableName"].(string)
 	}
-	if strings.Contains(tableName, ":table/") {
-		tableName = tableName[strings.LastIndex(tableName, "/")+1:]
-	}
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName)
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, tableName, catalog.ActionDynamoDBDeleteResourcePolicy)
 	if !ok {
 		return
 	}
@@ -2802,6 +2814,24 @@ func (s *Server) dynamoBatchExecuteStatement(
 	s.writeSuccessAudit(r, requestID, eventID, verified, dynamoEventSource, "BatchExecuteStatement", readOnly)
 }
 
+// dynamoPartiQLAction maps a PartiQL statement kind to the IAM action AWS
+// requires for it. ExecuteStatement is not an IAM action: the service
+// authorizes the underlying PartiQL read or write instead.
+func dynamoPartiQLAction(kind string) string {
+	switch kind {
+	case "INSERT":
+		return catalog.ActionDynamoDBPartiQLInsert
+	case "SELECT":
+		return catalog.ActionDynamoDBPartiQLSelect
+	case "DELETE":
+		return catalog.ActionDynamoDBPartiQLDelete
+	case "UPDATE":
+		return catalog.ActionDynamoDBPartiQLUpdate
+	default:
+		return ""
+	}
+}
+
 func (s *Server) dynamoRunPartiQL(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -2811,27 +2841,31 @@ func (s *Server) dynamoRunPartiQL(
 	readOnly bool,
 	op ddb.PartiQLOp,
 ) ([]ddb.ItemMap, bool) {
-	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, op.TableName)
+	// Resolve the IAM action and reject an unsupported statement kind before any
+	// table lookup, so a bad statement is a validation error regardless of
+	// whether the table exists.
+	partiQLAction := dynamoPartiQLAction(op.Kind)
+	if partiQLAction == "" {
+		s.writeDynamoError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
+			"unsupported PartiQL statement", readOnly, eventID, verified)
+		return nil, false
+	}
+	table, ok := s.dynamoTableOrErr(w, r, body, requestID, eventID, verified, readOnly, op.TableName, partiQLAction)
 	if !ok {
+		return nil, false
+	}
+	if !s.authorizeDynamoDB(verified, partiQLAction, table.TableARN, table.ResourcePolicy) {
+		s.writeDynamoError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+			"User is not authorized to perform "+partiQLAction+".", readOnly, eventID, verified)
 		return nil, false
 	}
 	switch op.Kind {
 	case "INSERT":
-		if !s.authorizeDynamoDB(verified, catalog.ActionDynamoDBExecuteStatement, table.TableARN, table.ResourcePolicy) {
-			s.writeDynamoError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
-				"User is not authorized to perform dynamodb:ExecuteStatement.", readOnly, eventID, verified)
-			return nil, false
-		}
 		if err := s.dynamoStoreItem(w, r, body, requestID, eventID, verified, readOnly, table, op.Item); err != nil {
 			return nil, false
 		}
 		return []ddb.ItemMap{}, true
 	case "SELECT":
-		if !s.authorizeDynamoDB(verified, catalog.ActionDynamoDBExecuteStatement, table.TableARN, table.ResourcePolicy) {
-			s.writeDynamoError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
-				"User is not authorized to perform dynamodb:ExecuteStatement.", readOnly, eventID, verified)
-			return nil, false
-		}
 		item, found, err := s.dynamoLoadItem(w, r, body, requestID, eventID, verified, readOnly, table, op.Key)
 		if err != nil {
 			return nil, false
@@ -2841,11 +2875,6 @@ func (s *Server) dynamoRunPartiQL(
 		}
 		return []ddb.ItemMap{item}, true
 	case "DELETE":
-		if !s.authorizeDynamoDB(verified, catalog.ActionDynamoDBExecuteStatement, table.TableARN, table.ResourcePolicy) {
-			s.writeDynamoError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
-				"User is not authorized to perform dynamodb:ExecuteStatement.", readOnly, eventID, verified)
-			return nil, false
-		}
 		itemPK, itemSK, err := ddb.PrimaryKeyStrings(table, op.Key)
 		if err != nil {
 			s.writeDynamoError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
@@ -2855,11 +2884,6 @@ func (s *Server) dynamoRunPartiQL(
 		_ = s.store.DeleteItem(table.AccountID, table.TableName, itemPK, itemSK)
 		return []ddb.ItemMap{}, true
 	case "UPDATE":
-		if !s.authorizeDynamoDB(verified, catalog.ActionDynamoDBExecuteStatement, table.TableARN, table.ResourcePolicy) {
-			s.writeDynamoError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
-				"User is not authorized to perform dynamodb:ExecuteStatement.", readOnly, eventID, verified)
-			return nil, false
-		}
 		existing, found, err := s.dynamoLoadItem(w, r, body, requestID, eventID, verified, readOnly, table, op.Key)
 		if err != nil {
 			return nil, false

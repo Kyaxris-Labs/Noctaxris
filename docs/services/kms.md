@@ -27,6 +27,16 @@ KMS uses `EvaluateKMS`: for key-scoped operations, identity Allow alone is not e
 
 When the authorized resource is a KMS key ARN, `kms:ResourceAliases` is that key's alias names (`alias/<name>`), loaded from the alias table. The value is a list. A key with no aliases still sets an empty list, so `ForAnyValue` does not match. A policy that does not mention `kms:ResourceAliases` is unchanged.
 
+A key-scoped API authorizes before it reports whether a key exists. When `KeyId`, `TargetKeyId`, or a `ReEncrypt` endpoint does not resolve, the caller is authorized against the ARN it named (key ARN, alias ARN, or a key ARN built from the bare id) and then receives one answer: `AccessDeniedException` when not allowed, `NotFoundException` when allowed. An unprivileged caller cannot tell a missing key from a denied key.
+
+Bare key ids resolve across accounts because a key policy can grant cross-account use. The handler authorizes against the key ARN and that key's policy before encrypt, decrypt, or any other crypto work, so a foreign key id alone grants nothing.
+
+`CreateAlias` and `UpdateAlias` require the target key to belong to the alias owner's account. Pointing an alias at another account's CMK is rejected.
+
+`RetireGrant` resolves the grant to its owning CMK and evaluates that key's policy. `KeyId` is optional for that reason: the grant already names its key, so the key policy still applies when `KeyId` is absent. A supplied `KeyId` that resolves to a different CMK leaves the grant in place. An omitted `RetiringPrincipal` is the caller who created the grant. That retiring principal can retire it. The grantee can retire it when the operations include `RetireGrant`.
+
+`CreateKey` and the other account-level KMS calls apply an identity `Deny` before the root Allow short-circuit.
+
 `Decrypt` may omit `KeyId`. The ciphertext carries the key id, and the response names the key that opened it. A caller who is allowed to decrypt and names a different key receives `IncorrectKeyException`. A caller who is denied `Decrypt` receives `AccessDeniedException` before that comparison. A mismatched `EncryptionContext` on the matching key remains `InvalidCiphertextException`.
 
 When `EncryptionContext` is present, request condition keys include `kms:EncryptionContext:<key>` for each pair and `kms:EncryptionContextKeys` (sorted, comma-joined). Ciphertext integrity binds the same map as AES-GCM AAD: a mismatched or omitted context fails decrypt with `InvalidCiphertextException`. Grants with EncryptionContext constraints match only when the request context satisfies Equals (exact map) or Subset (contains all pairs). `RevokeGrant` requires `KeyId` and removes the grant only on that CMK.

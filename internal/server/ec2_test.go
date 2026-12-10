@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Kyaxris-Labs/Noctaxris/internal/store"
 )
 
 func mustEC2Query(t *testing.T, handler http.Handler, body string, now time.Time) *httptest.ResponseRecorder {
@@ -92,6 +94,58 @@ func TestEC2UnknownAMIFallsBackToAlpine(t *testing.T) {
 	}
 	if !strings.Contains(run.Body.String(), "ami-0realawsami12345") {
 		t.Fatalf("want request ImageId preserved: %q", run.Body.String())
+	}
+}
+
+func TestEC2OwnerFollowsCallerAndCatalogPublisher(t *testing.T) {
+	srv, st, _ := newTestServerStore(t)
+	handler := srv.Handler()
+	now := time.Now().UTC().Truncate(time.Second)
+	acct, err := st.SeedStandaloneAccount("ec2-owner", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acct.AccountID == "000000000001" {
+		t.Fatal("standalone account reused the management account")
+	}
+
+	post := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := mustNewRequest(t, http.MethodPost, "http://127.0.0.1:4566/", []byte(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		signHeader(t, req, []byte(body), acct.AccessKeyID, acct.SecretAccessKey, testRegion, "ec2", now)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	run := post(strings.Join([]string{
+		"Action=RunInstances",
+		"Version=2016-11-15",
+		"ImageId=ami-alpine",
+		"InstanceType=t3.micro",
+		"MinCount=1",
+		"MaxCount=1",
+	}, "&"))
+	if run.Code != http.StatusOK || strings.Contains(run.Body.String(), "000000000001") ||
+		!strings.Contains(run.Body.String(), "<ownerId>"+acct.AccountID+"</ownerId>") {
+		t.Fatalf("RunInstances status=%d body=%q", run.Code, run.Body.String())
+	}
+	id := regexp.MustCompile(`<instanceId>(i-[^<]+)</instanceId>`).FindStringSubmatch(run.Body.String())
+	if len(id) != 2 {
+		t.Fatalf("missing instance id: %q", run.Body.String())
+	}
+
+	desc := post("Action=DescribeInstances&Version=2016-11-15&InstanceId.1=" + id[1])
+	if desc.Code != http.StatusOK || strings.Contains(desc.Body.String(), "000000000001") ||
+		!strings.Contains(desc.Body.String(), "<ownerId>"+acct.AccountID+"</ownerId>") {
+		t.Fatalf("DescribeInstances status=%d body=%q", desc.Code, desc.Body.String())
+	}
+
+	images := post("Action=DescribeImages&Version=2016-11-15&ImageId.1=ami-alpine")
+	if images.Code != http.StatusOK || strings.Contains(images.Body.String(), "000000000001") ||
+		!strings.Contains(images.Body.String(), "<imageOwnerId>"+store.PublicCatalogAMIOwner+"</imageOwnerId>") {
+		t.Fatalf("DescribeImages status=%d body=%q", images.Code, images.Body.String())
 	}
 }
 

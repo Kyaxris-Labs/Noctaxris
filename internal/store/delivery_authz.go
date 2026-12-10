@@ -143,14 +143,14 @@ func (s *Store) deliveryRoleSessionAllows(accountID, roleARN, action, targetARN,
 }
 
 // DeliveryTargetResourcePolicyAllows reports whether the target resource policy
-// Allows action for the given service principal (or account root).
+// Allows action for the given service principal.
 // sourceARN populates aws:SourceArn / aws:SourceAccount for Condition evaluation.
 func (s *Store) DeliveryTargetResourcePolicyAllows(accountID, targetARN, action, servicePrincipal, sourceARN string) bool {
 	return s.deliveryTargetResourcePolicyAllows(accountID, targetARN, action, servicePrincipal, sourceARN)
 }
 
 // deliveryTargetResourcePolicyAllows reports whether the target resource policy
-// Allows action for the given service principal (or account root).
+// Allows action for the given service principal.
 // sourceARN populates aws:SourceArn / aws:SourceAccount for Condition evaluation.
 // For SQS/Lambda/SNS/Logs/Kinesis/SFN ARNs, policy is loaded under the resource owner account.
 // Empty or missing policy denies (fail-closed; not an open proxy).

@@ -12,11 +12,17 @@ import (
 	"time"
 
 	"github.com/Kyaxris-Labs/Noctaxris/internal/catalog"
+	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/authn"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/sts"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/services/iam"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/store"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/validate"
 )
+
+// iamActionPassRole is the identity permission AWS requires before a role is
+// handed to another service. IAM APIs such as AddRoleToInstanceProfile check it
+// on the role ARN without requiring the service principal in the trust policy.
+const iamActionPassRole = "iam:PassRole"
 
 // handleIAMIdentity handles IAM query actions for groups, boundaries, instance profiles, IdP, and MFA.
 // Returns handled=false when action is not one of those identity APIs.
@@ -26,7 +32,7 @@ func (s *Server) handleIAMIdentity(
 	params map[string]string,
 	requestID, eventID, action string,
 	accountID string,
-	verifiedAccessKeyID string,
+	verified *authn.Verified,
 	readOnly bool,
 ) (payload []byte, handled bool, err error) {
 	switch action {
@@ -35,18 +41,18 @@ func (s *Server) handleIAMIdentity(
 		groupName := params["GroupName"]
 		if groupName == "" {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
-				"GroupName is required.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"GroupName is required.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		groupID, arn, createErr := s.store.CreateGroup(accountID, groupName)
 		if createErr != nil {
 			if validate.IsInvalid(createErr) {
 				s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
-					createErr.Error(), readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+					createErr.Error(), readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 				return nil, true, errHandled
 			}
 			s.writeAWSError(w, requestID, http.StatusConflict, "EntityAlreadyExists",
-				"Group already exists.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Group already exists.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.CreateGroupXML(store.Group{
@@ -58,11 +64,11 @@ func (s *Server) handleIAMIdentity(
 		if delErr := s.store.DeleteGroup(accountID, params["GroupName"]); delErr != nil {
 			if errors.Is(delErr, sql.ErrNoRows) {
 				s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-					"Group not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+					"Group not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 				return nil, true, errHandled
 			}
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "DeleteConflict",
-				"Unable to delete group.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to delete group.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.DeleteGroupXML(requestID)
@@ -72,13 +78,13 @@ func (s *Server) handleIAMIdentity(
 		g, getErr := s.store.GetGroup(accountID, params["GroupName"])
 		if getErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Group not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Group not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		members, listErr := s.store.ListGroupMembers(accountID, params["GroupName"])
 		if listErr != nil {
 			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to list group members.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to list group members.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.GetGroupXML(g, members, requestID)
@@ -88,7 +94,7 @@ func (s *Server) handleIAMIdentity(
 		groups, listErr := s.store.ListGroups(accountID)
 		if listErr != nil {
 			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to list groups.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to list groups.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.ListGroupsXML(groups, requestID)
@@ -97,7 +103,7 @@ func (s *Server) handleIAMIdentity(
 		handled = true
 		if addErr := s.store.AddUserToGroup(accountID, params["GroupName"], params["UserName"]); addErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Unable to add user to group.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to add user to group.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.AddUserToGroupXML(requestID)
@@ -106,16 +112,19 @@ func (s *Server) handleIAMIdentity(
 		handled = true
 		if remErr := s.store.RemoveUserFromGroup(accountID, params["GroupName"], params["UserName"]); remErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Unable to remove user from group.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to remove user from group.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.RemoveUserFromGroupXML(requestID)
 
 	case catalog.ActionIAMAttachGroupPolicy, "AttachGroupPolicy":
 		handled = true
+		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verified.AccessKeyID, accountID, params["PolicyArn"], "Policy is in another account.") {
+			return nil, true, errHandled
+		}
 		if attErr := s.store.AttachGroupPolicy(accountID, params["GroupName"], params["PolicyArn"]); attErr != nil {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "NoSuchEntity",
-				"Unable to attach group policy.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to attach group policy.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.AttachGroupPolicyXML(requestID)
@@ -124,7 +133,7 @@ func (s *Server) handleIAMIdentity(
 		handled = true
 		if detErr := s.store.DetachGroupPolicy(accountID, params["GroupName"], params["PolicyArn"]); detErr != nil {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "NoSuchEntity",
-				"Unable to detach group policy.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to detach group policy.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.DetachGroupPolicyXML(requestID)
@@ -134,13 +143,13 @@ func (s *Server) handleIAMIdentity(
 		g, getErr := s.store.GetGroup(accountID, params["GroupName"])
 		if getErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Group not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Group not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		refs, listErr := s.store.ListAttachedPolicyRefs(g.ARN)
 		if listErr != nil {
 			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to list attached group policies.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to list attached group policies.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.ListAttachedGroupPoliciesXML(refs, requestID)
@@ -153,7 +162,7 @@ func (s *Server) handleIAMIdentity(
 		}
 		if putErr := s.store.PutGroupInlinePolicy(accountID, params["GroupName"], params["PolicyName"], doc); putErr != nil {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "MalformedPolicyDocument",
-				"Unable to put group policy.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to put group policy.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.PutGroupPolicyXML(requestID)
@@ -163,13 +172,13 @@ func (s *Server) handleIAMIdentity(
 		g, getErr := s.store.GetGroup(accountID, params["GroupName"])
 		if getErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Group not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Group not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		p, getErr := s.store.GetInlinePolicy(g.ARN, params["PolicyName"])
 		if getErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Policy not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Policy not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.GetGroupPolicyXML(params["GroupName"], params["PolicyName"], p.Document, requestID)
@@ -179,12 +188,12 @@ func (s *Server) handleIAMIdentity(
 		g, getErr := s.store.GetGroup(accountID, params["GroupName"])
 		if getErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Group not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Group not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		if delErr := s.store.DeleteInlinePolicy(g.ARN, params["PolicyName"]); delErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Policy not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Policy not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.DeleteGroupPolicyXML(requestID)
@@ -194,13 +203,13 @@ func (s *Server) handleIAMIdentity(
 		g, getErr := s.store.GetGroup(accountID, params["GroupName"])
 		if getErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Group not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Group not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		pols, listErr := s.store.ListInlinePolicies(g.ARN)
 		if listErr != nil {
 			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to list group policies.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to list group policies.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		names := make([]string, 0, len(pols))
@@ -211,9 +220,12 @@ func (s *Server) handleIAMIdentity(
 
 	case catalog.ActionIAMPutUserPermissionsBoundary, "PutUserPermissionsBoundary":
 		handled = true
+		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verified.AccessKeyID, accountID, params["PermissionsBoundary"], "Policy is in another account.") {
+			return nil, true, errHandled
+		}
 		if putErr := s.store.PutUserPermissionsBoundary(accountID, params["UserName"], params["PermissionsBoundary"]); putErr != nil {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "NoSuchEntity",
-				"Unable to put user permissions boundary.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to put user permissions boundary.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.PutUserPermissionsBoundaryXML(requestID)
@@ -223,7 +235,7 @@ func (s *Server) handleIAMIdentity(
 		arn, getErr := s.store.GetUserPermissionsBoundary(accountID, params["UserName"])
 		if getErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Permissions boundary not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Permissions boundary not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.GetUserPermissionsBoundaryXML(arn, requestID)
@@ -232,16 +244,19 @@ func (s *Server) handleIAMIdentity(
 		handled = true
 		if delErr := s.store.DeleteUserPermissionsBoundary(accountID, params["UserName"]); delErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Permissions boundary not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Permissions boundary not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.DeleteUserPermissionsBoundaryXML(requestID)
 
 	case catalog.ActionIAMPutRolePermissionsBoundary, "PutRolePermissionsBoundary":
 		handled = true
+		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verified.AccessKeyID, accountID, params["PermissionsBoundary"], "Policy is in another account.") {
+			return nil, true, errHandled
+		}
 		if putErr := s.store.PutRolePermissionsBoundary(accountID, params["RoleName"], params["PermissionsBoundary"]); putErr != nil {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "NoSuchEntity",
-				"Unable to put role permissions boundary.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to put role permissions boundary.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.PutRolePermissionsBoundaryXML(requestID)
@@ -251,7 +266,7 @@ func (s *Server) handleIAMIdentity(
 		arn, getErr := s.store.GetRolePermissionsBoundary(accountID, params["RoleName"])
 		if getErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Permissions boundary not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Permissions boundary not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.GetRolePermissionsBoundaryXML(arn, requestID)
@@ -260,7 +275,7 @@ func (s *Server) handleIAMIdentity(
 		handled = true
 		if delErr := s.store.DeleteRolePermissionsBoundary(accountID, params["RoleName"]); delErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Permissions boundary not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Permissions boundary not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.DeleteRolePermissionsBoundaryXML(requestID)
@@ -272,11 +287,11 @@ func (s *Server) handleIAMIdentity(
 		if createErr != nil {
 			if validate.IsInvalid(createErr) {
 				s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
-					createErr.Error(), readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+					createErr.Error(), readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 				return nil, true, errHandled
 			}
 			s.writeAWSError(w, requestID, http.StatusConflict, "EntityAlreadyExists",
-				"Instance profile already exists.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Instance profile already exists.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.CreateInstanceProfileXML(store.InstanceProfile{
@@ -288,11 +303,11 @@ func (s *Server) handleIAMIdentity(
 		if delErr := s.store.DeleteInstanceProfile(accountID, params["InstanceProfileName"]); delErr != nil {
 			if errors.Is(delErr, sql.ErrNoRows) {
 				s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-					"Instance profile not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+					"Instance profile not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 				return nil, true, errHandled
 			}
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "DeleteConflict",
-				"Unable to delete instance profile.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to delete instance profile.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.DeleteInstanceProfileXML(requestID)
@@ -302,23 +317,37 @@ func (s *Server) handleIAMIdentity(
 		p, getErr := s.store.GetInstanceProfile(accountID, params["InstanceProfileName"])
 		if getErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Instance profile not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Instance profile not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.GetInstanceProfileXML(p, requestID)
 
 	case catalog.ActionIAMAddRoleToInstanceProfile, "AddRoleToInstanceProfile":
 		handled = true
+		// Attaching a role to a profile hands that role to EC2, so AWS also
+		// requires iam:PassRole on the role itself here, separate from the
+		// iam:AddRoleToInstanceProfile permission checked on the profile ARN.
+		roleName := strings.TrimSpace(params["RoleName"])
+		if roleName == "" {
+			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
+				"RoleName is required.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
+			return nil, true, errHandled
+		}
+		if !s.authorize(verified, iamActionPassRole, store.RoleARN(accountID, roleName)) {
+			s.writeAWSError(w, requestID, http.StatusForbidden, "AccessDenied",
+				"User is not authorized to perform iam:PassRole on the role.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
+			return nil, true, errHandled
+		}
 		if addErr := s.store.AddRoleToInstanceProfile(accountID, params["InstanceProfileName"], params["RoleName"]); addErr != nil {
 			// Store wraps GetInstanceProfile/GetRole (sql.ErrNoRows) for missing entities;
 			// one-role limit returns a plain error without ErrNoRows.
 			if errors.Is(addErr, sql.ErrNoRows) {
 				s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-					"Instance profile or role not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+					"Instance profile or role not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 				return nil, true, errHandled
 			}
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "LimitExceeded",
-				addErr.Error(), readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				addErr.Error(), readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.AddRoleToInstanceProfileXML(requestID)
@@ -327,7 +356,7 @@ func (s *Server) handleIAMIdentity(
 		handled = true
 		if remErr := s.store.RemoveRoleFromInstanceProfile(accountID, params["InstanceProfileName"], params["RoleName"]); remErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Unable to remove role from instance profile.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to remove role from instance profile.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.RemoveRoleFromInstanceProfileXML(requestID)
@@ -337,7 +366,7 @@ func (s *Server) handleIAMIdentity(
 		profiles, listErr := s.store.ListInstanceProfiles(accountID)
 		if listErr != nil {
 			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to list instance profiles.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to list instance profiles.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.ListInstanceProfilesXML(profiles, requestID)
@@ -348,11 +377,11 @@ func (s *Server) handleIAMIdentity(
 		if listErr != nil {
 			if errors.Is(listErr, sql.ErrNoRows) {
 				s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-					"The role cannot be found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+					"The role cannot be found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 				return nil, true, errHandled
 			}
 			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to list instance profiles for role.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to list instance profiles for role.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.ListInstanceProfilesForRoleXML(profiles, requestID)
@@ -370,19 +399,19 @@ func (s *Server) handleIAMIdentity(
 		arn, createErr := s.store.PutOIDCProviderOpts(accountID, oidcURL, clientIDs, thumbprints)
 		if createErr != nil {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
-				createErr.Error(), readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				createErr.Error(), readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.CreateOpenIDConnectProviderXML(arn, requestID)
 
 	case catalog.ActionIAMDeleteOpenIDConnectProvider, "DeleteOpenIDConnectProvider":
 		handled = true
-		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verifiedAccessKeyID, accountID, params["OpenIDConnectProviderArn"], "Provider is in another account.") {
+		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verified.AccessKeyID, accountID, params["OpenIDConnectProviderArn"], "Provider is in another account.") {
 			return nil, true, errHandled
 		}
 		if delErr := s.store.DeleteOIDCProvider(params["OpenIDConnectProviderArn"]); delErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"OIDC provider not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"OIDC provider not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.DeleteOpenIDConnectProviderXML(requestID)
@@ -392,20 +421,20 @@ func (s *Server) handleIAMIdentity(
 		providers, listErr := s.store.ListOIDCProviders(accountID)
 		if listErr != nil {
 			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to list OIDC providers.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to list OIDC providers.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.ListOpenIDConnectProvidersXML(providers, requestID)
 
 	case catalog.ActionIAMGetOpenIDConnectProvider, "GetOpenIDConnectProvider":
 		handled = true
-		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verifiedAccessKeyID, accountID, params["OpenIDConnectProviderArn"], "Provider is in another account.") {
+		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verified.AccessKeyID, accountID, params["OpenIDConnectProviderArn"], "Provider is in another account.") {
 			return nil, true, errHandled
 		}
 		p, getErr := s.store.GetOIDCProvider(params["OpenIDConnectProviderArn"])
 		if getErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"OIDC provider not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"OIDC provider not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.GetOpenIDConnectProviderXML(p, requestID)
@@ -417,19 +446,19 @@ func (s *Server) handleIAMIdentity(
 		arn, createErr := s.store.PutSAMLProvider(accountID, params["Name"], meta)
 		if createErr != nil {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
-				createErr.Error(), readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				createErr.Error(), readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.CreateSAMLProviderXML(arn, requestID)
 
 	case catalog.ActionIAMDeleteSAMLProvider, "DeleteSAMLProvider":
 		handled = true
-		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verifiedAccessKeyID, accountID, params["SAMLProviderArn"], "Provider is in another account.") {
+		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verified.AccessKeyID, accountID, params["SAMLProviderArn"], "Provider is in another account.") {
 			return nil, true, errHandled
 		}
 		if delErr := s.store.DeleteSAMLProvider(params["SAMLProviderArn"]); delErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"SAML provider not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"SAML provider not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.DeleteSAMLProviderXML(requestID)
@@ -439,20 +468,20 @@ func (s *Server) handleIAMIdentity(
 		providers, listErr := s.store.ListSAMLProviders(accountID)
 		if listErr != nil {
 			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to list SAML providers.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to list SAML providers.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.ListSAMLProvidersXML(providers, requestID)
 
 	case catalog.ActionIAMGetSAMLProvider, "GetSAMLProvider":
 		handled = true
-		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verifiedAccessKeyID, accountID, params["SAMLProviderArn"], "Provider is in another account.") {
+		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verified.AccessKeyID, accountID, params["SAMLProviderArn"], "Provider is in another account.") {
 			return nil, true, errHandled
 		}
 		p, getErr := s.store.GetSAMLProvider(params["SAMLProviderArn"])
 		if getErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"SAML provider not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"SAML provider not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.GetSAMLProviderXML(p, requestID)
@@ -462,13 +491,13 @@ func (s *Server) handleIAMIdentity(
 		seed := make([]byte, 20)
 		if _, randErr := rand.Read(seed); randErr != nil {
 			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to generate MFA seed.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to generate MFA seed.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		serial, createErr := s.store.CreateVirtualMFADevice(accountID, seed)
 		if createErr != nil {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
-				createErr.Error(), readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				createErr.Error(), readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		// Lab: return hex(seed) in Base32StringSeed for deterministic TokenCode tests.
@@ -482,33 +511,38 @@ func (s *Server) handleIAMIdentity(
 		code2 := params["AuthenticationCode2"]
 		if userName == "" || serial == "" {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
-				"UserName and SerialNumber are required.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"UserName and SerialNumber are required.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		if code1 == "" || code2 == "" {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
-				"AuthenticationCode1 and AuthenticationCode2 are required.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"AuthenticationCode1 and AuthenticationCode2 are required.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
+			return nil, true, errHandled
+		}
+		if !s.authorize(verified, catalog.ActionIAMEnableMFADevice, store.UserARN(accountID, "/", userName)) {
+			s.writeAWSError(w, requestID, http.StatusForbidden, "AccessDenied",
+				"User is not authorized to perform iam:EnableMFADevice.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		dev, getDevErr := s.store.GetMFADevice(accountID, serial)
 		if getDevErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Unable to enable MFA device.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to enable MFA device.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		if !sts.ValidateLabEnrollmentCodes(dev.Seed, code1, code2, time.Now().UTC()) {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "InvalidAuthenticationCode",
-				"Authentication codes do not match consecutive lab MFA tokens.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Authentication codes do not match consecutive lab MFA tokens.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		if enErr := s.store.EnableMFADevice(accountID, serial, userName); enErr != nil {
 			if errors.Is(enErr, store.ErrMFADeviceAlreadyEnabled) {
 				s.writeAWSError(w, requestID, http.StatusConflict, "EntityAlreadyExists",
-					"MFA device is already enabled.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+					"MFA device is already enabled.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 				return nil, true, errHandled
 			}
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"Unable to enable MFA device.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to enable MFA device.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.EnableMFADeviceXML(requestID)
@@ -518,7 +552,7 @@ func (s *Server) handleIAMIdentity(
 		devices, listErr := s.store.ListMFADevices(accountID, params["UserName"])
 		if listErr != nil {
 			s.writeAWSError(w, requestID, http.StatusInternalServerError, "InternalFailure",
-				"Unable to list MFA devices.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"Unable to list MFA devices.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.ListMFADevicesXML(devices, requestID)
@@ -529,12 +563,17 @@ func (s *Server) handleIAMIdentity(
 		serial := params["SerialNumber"]
 		if userName == "" || serial == "" {
 			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
-				"UserName and SerialNumber are required.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"UserName and SerialNumber are required.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
+			return nil, true, errHandled
+		}
+		if !s.authorize(verified, catalog.ActionIAMDeactivateMFADevice, store.UserARN(accountID, "/", userName)) {
+			s.writeAWSError(w, requestID, http.StatusForbidden, "AccessDenied",
+				"User is not authorized to perform iam:DeactivateMFADevice.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		if deErr := s.store.DeactivateMFADevice(accountID, serial, userName); deErr != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
-				"MFA device not found.", readOnly, r, eventID, verifiedAccessKeyID, accountID, true)
+				"MFA device not found.", readOnly, r, eventID, verified.AccessKeyID, accountID, true)
 			return nil, true, errHandled
 		}
 		payload, err = iam.DeactivateMFADeviceXML(requestID)

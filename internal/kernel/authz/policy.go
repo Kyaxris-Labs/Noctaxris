@@ -15,11 +15,14 @@ type policyDocument struct {
 }
 
 type statement struct {
-	Effect    string          `json:"Effect"`
-	Action    stringOrSlice   `json:"Action"`
-	Resource  stringOrSlice   `json:"Resource"`
-	Principal *principalSpec  `json:"Principal"`
-	Condition json.RawMessage `json:"Condition"`
+	Effect       string          `json:"Effect"`
+	Action       stringOrSlice   `json:"Action"`
+	NotAction    stringOrSlice   `json:"NotAction"`
+	Resource     stringOrSlice   `json:"Resource"`
+	NotResource  stringOrSlice   `json:"NotResource"`
+	Principal    *principalSpec  `json:"Principal"`
+	NotPrincipal *principalSpec  `json:"NotPrincipal"`
+	Condition    json.RawMessage `json:"Condition"`
 }
 
 // stringOrSlice unmarshals a JSON string or array of strings.
@@ -167,6 +170,39 @@ func resourcesMatch(patterns stringOrSlice, resource string) bool {
 	return false
 }
 
+// actionElementMatches applies Action or NotAction. A statement that sets both
+// does not match. NotAction matches when the request action is outside the set.
+func actionElementMatches(st statement, action string) bool {
+	if len(st.Action) > 0 && len(st.NotAction) > 0 {
+		return false
+	}
+	if len(st.NotAction) > 0 {
+		return !actionsMatch(st.NotAction, action)
+	}
+	return actionsMatch(st.Action, action)
+}
+
+// resourceElementMatches applies Resource or NotResource. Both set means no match.
+// An empty element does not match, which is what identity statements require.
+func resourceElementMatches(st statement, resource string) bool {
+	if len(st.Resource) > 0 && len(st.NotResource) > 0 {
+		return false
+	}
+	if len(st.NotResource) > 0 {
+		return !resourcesMatch(st.NotResource, resource)
+	}
+	return resourcesMatch(st.Resource, resource)
+}
+
+// resourceElementOptionalMatches is resourceElementMatches for trust and
+// service-delivery statements, where an omitted Resource element matches.
+func resourceElementOptionalMatches(st statement, resource string) bool {
+	if len(st.Resource) == 0 && len(st.NotResource) == 0 {
+		return true
+	}
+	return resourceElementMatches(st, resource)
+}
+
 func statementMatches(st statement, ctx RequestContext) (matches bool, catalogUnknown bool) {
 	keys := ctx.ConditionKeys
 	if keys == nil {
@@ -181,13 +217,15 @@ func statementMatches(st statement, ctx RequestContext) (matches bool, catalogUn
 		return false, false
 	}
 	// Identity statements omit Principal. Resource-based docs use resourceStatementMatches.
-	if st.Principal != nil && !principalMatches(*st.Principal, ctx.Principal) {
+	if st.Principal != nil || st.NotPrincipal != nil {
+		if !principalElementMatches(st, ctx.Principal, false) {
+			return false, false
+		}
+	}
+	if !actionElementMatches(st, ctx.Action) {
 		return false, false
 	}
-	if !actionsMatch(st.Action, ctx.Action) {
-		return false, false
-	}
-	if !resourcesMatch(st.Resource, ctx.Resource) {
+	if !resourceElementMatches(st, ctx.Resource) {
 		return false, false
 	}
 	switch conditionApplies(st.Condition, keys) {
@@ -233,7 +271,7 @@ func resourceStatementMatches(st statement, ctx RequestContext) (matches bool, c
 	if !effect {
 		return false, false
 	}
-	if st.Principal == nil || !principalMatches(*st.Principal, ctx.Principal) {
+	if !principalElementMatches(st, ctx.Principal, false) {
 		return false, false
 	}
 	return resourceStatementBodyMatches(st, ctx, keys)
@@ -254,17 +292,17 @@ func resourceStatementMatchesDelegated(st statement, ctx RequestContext) (matche
 	if !effect {
 		return false, false
 	}
-	if st.Principal == nil || !principalMatchesDelegatedAccount(*st.Principal, ctx.Principal) {
+	if !principalElementMatches(st, ctx.Principal, true) {
 		return false, false
 	}
 	return resourceStatementBodyMatches(st, ctx, keys)
 }
 
 func resourceStatementBodyMatches(st statement, ctx RequestContext, keys map[string]string) (matches bool, catalogUnknown bool) {
-	if !actionsMatch(st.Action, ctx.Action) {
+	if !actionElementMatches(st, ctx.Action) {
 		return false, false
 	}
-	if !resourcesMatch(st.Resource, ctx.Resource) {
+	if !resourceElementMatches(st, ctx.Resource) {
 		return false, false
 	}
 	switch conditionApplies(st.Condition, keys) {
@@ -292,13 +330,13 @@ func trustStatementMatches(st statement, ctx RequestContext) (matches bool, cata
 	if !effect {
 		return false, false
 	}
-	if st.Principal == nil || !principalMatchesDelegatedAccount(*st.Principal, ctx.Principal) {
+	if !principalElementMatches(st, ctx.Principal, true) {
 		return false, false
 	}
-	if !actionsMatch(st.Action, ctx.Action) {
+	if !actionElementMatches(st, ctx.Action) {
 		return false, false
 	}
-	if len(st.Resource) > 0 && !resourcesMatch(st.Resource, ctx.Resource) {
+	if !resourceElementOptionalMatches(st, ctx.Resource) {
 		return false, false
 	}
 	switch conditionApplies(st.Condition, keys) {
@@ -323,13 +361,37 @@ func principalMatchesDelegatedAccount(spec principalSpec, caller identity.Princi
 	return matchPrincipal(spec, caller, true)
 }
 
+// principalElementMatches applies Principal or NotPrincipal. A statement with
+// neither does not match. A statement with both is invalid and does not match.
+func principalElementMatches(st statement, caller identity.Principal, delegateAccount bool) bool {
+	if st.Principal != nil && st.NotPrincipal != nil {
+		return false
+	}
+	match := principalMatches
+	if delegateAccount {
+		match = principalMatchesDelegatedAccount
+	}
+	if st.NotPrincipal != nil {
+		return !match(*st.NotPrincipal, caller)
+	}
+	if st.Principal == nil {
+		return false
+	}
+	return match(*st.Principal, caller)
+}
+
 func matchPrincipal(spec principalSpec, caller identity.Principal, delegateAccount bool) bool {
 	if spec.All {
 		return true
 	}
 	for _, p := range spec.Federated {
 		if p == "*" {
-			return true
+			// Any federated principal. An IAM user, role, root, or anonymous
+			// caller is not a federated principal.
+			if caller.Kind == identity.KindFederated || caller.FederatedProviderARN != "" {
+				return true
+			}
+			continue
 		}
 		if caller.FederatedProviderARN != "" && p == caller.FederatedProviderARN {
 			return true

@@ -185,8 +185,9 @@ func (s *Server) eventsPutEvents(
 		if v := stringParam(m["Time"]); v != "" {
 			entry.Time = v
 		}
+		entry.Owner = owner
 		entries = append(entries, entry)
-		ownerByBus[busName] = owner
+		ownerByBus[owner+"\n"+busName] = owner
 	}
 	if len(entries) == 0 {
 		s.writeEventsError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
@@ -194,13 +195,32 @@ func (s *Server) eventsPutEvents(
 		return
 	}
 
-	for busName, owner := range ownerByBus {
-		bus, err := s.store.DescribeEventBus(owner, busName)
+	for key, owner := range ownerByBus {
+		busName := key
+		if i := strings.Index(key, "\n"); i >= 0 {
+			busName = key[i+1:]
+		}
+		bus, err := s.store.GetEventBus(owner, busName)
 		if errors.Is(err, store.ErrNoSuchEventBus) {
-			s.writeEventsError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-				"Event bus does not exist.", readOnly, eventID, verified)
-			return
-		} else if err != nil {
+			provisional := store.EventBus{
+				AccountID: owner,
+				Name:      busName,
+				ARN:       store.EventBusARN(store.DefaultEventsRegion, owner, busName),
+			}
+			if !s.authorizeEventsPutEvents(verified, provisional) {
+				s.writeEventsError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+					"User is not authorized to perform events:PutEvents.", readOnly, eventID, verified)
+				return
+			}
+			if busName == store.DefaultEventBusName && owner == verified.AccountID {
+				bus, err = s.store.DescribeEventBus(owner, busName)
+			} else {
+				s.writeEventsError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
+					"Event bus does not exist.", readOnly, eventID, verified)
+				return
+			}
+		}
+		if err != nil {
 			s.writeEventsError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
 				"Unable to resolve event bus.", readOnly, eventID, verified)
 			return
@@ -806,11 +826,14 @@ func stringParam(v any) string {
 func groupPutEventsByOwner(entries []store.PutEventsEntry, ownerByBus map[string]string) map[string][]store.PutEventsEntry {
 	out := map[string][]store.PutEventsEntry{}
 	for _, e := range entries {
-		bus := store.DefaultEventBusName
-		if strings.TrimSpace(e.EventBusName) != "" {
-			bus = e.EventBusName
+		owner := strings.TrimSpace(e.Owner)
+		if owner == "" {
+			bus := store.DefaultEventBusName
+			if strings.TrimSpace(e.EventBusName) != "" {
+				bus = e.EventBusName
+			}
+			owner = ownerByBus[bus]
 		}
-		owner := ownerByBus[bus]
 		if owner == "" {
 			continue
 		}

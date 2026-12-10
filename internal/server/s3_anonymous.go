@@ -60,10 +60,22 @@ func (s *Server) tryAnonymousS3Object(
 	verified := s.anonymousS3Verified(ref.accountID, r)
 	resource := store.ObjectARN(bucket, strings.TrimPrefix(key, "/"))
 
-	objectACL := ""
-	meta, headErr := s.store.HeadObject(ref.accountID, bucket, key)
-	if headErr == nil {
-		objectACL = meta.CannedACL
+	// Authorize against the version actually being served. An older version may
+	// have been private even when the latest object is public.
+	objectACL, aclErr := s.store.ObjectVersionCannedACL(ref.accountID, bucket, key, r.URL.Query().Get("versionId"))
+	if aclErr != nil {
+		objectACL = ""
+	}
+
+	anonCtx := authz.RequestContext{
+		Principal: identity.AnonymousPrincipal(ref.accountID),
+		Action:    "s3:GetObject",
+		Resource:  resource,
+	}
+	if s.resourceAccountRCPDenies(anonCtx, "", ref.accountID) {
+		s.writeS3Error(w, r, requestID, eventID, verified, readOnly, http.StatusForbidden, "AccessDenied",
+			"Access Denied", eventNameForAnonymousS3(r))
+		return true
 	}
 
 	if authz.EvaluateAnonymousS3GetObject(authz.AnonymousS3GetRequest{

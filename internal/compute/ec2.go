@@ -265,6 +265,11 @@ func (c *Client) TerminateEC2Instance(ctx context.Context, containerID string) e
 	if containerID == "" {
 		return fmt.Errorf("compute: container ID is required")
 	}
+	if ip, ipErr := c.ContainerNetworkIP(ctx, containerID, EC2NetworkName); ipErr == nil {
+		if inspRes, inspErr := c.cli.ContainerInspect(ctx, EC2IMDSContainerName, client.ContainerInspectOptions{}); inspErr == nil {
+			_ = c.clearEC2IMDSFile(ctx, inspRes.Container.ID, ip)
+		}
+	}
 	if _, err := c.cli.ContainerRemove(ctx, containerID, client.ContainerRemoveOptions{Force: true}); err != nil {
 		if cerrdefs.IsNotFound(err) {
 			return nil

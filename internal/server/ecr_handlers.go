@@ -17,6 +17,8 @@ import (
 	ecrsvc "github.com/Kyaxris-Labs/Noctaxris/internal/services/ecr"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/store"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/validate"
+
+	digestpkg "github.com/opencontainers/go-digest"
 )
 
 const (
@@ -202,6 +204,7 @@ func (s *Server) ecrRepositoryMetaOrErr(
 	readOnly bool,
 	name string,
 	registryID string,
+	actions ...string,
 ) (ecrRepositoryMeta, bool) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -220,6 +223,25 @@ func (s *Server) ecrRepositoryMetaOrErr(
 		return ecrRepositoryMeta{}, false
 	}
 	if len(repos) == 0 {
+		// Authorize against the repository ARN the caller named before reporting
+		// that it is missing, so a missing repository and a denied repository
+		// answer the same way for a caller with no permission.
+		allowed := false
+		arn := store.RepositoryARN(s.ecrRegion(verified), registryID, name)
+		for _, action := range actions {
+			if action == "" {
+				continue
+			}
+			if s.authorizeECR(verified, action, arn, "") {
+				allowed = true
+				break
+			}
+		}
+		if len(actions) > 0 && !allowed {
+			s.writeECRError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+				"User is not authorized to perform "+actions[0]+".", readOnly, eventID, verified)
+			return ecrRepositoryMeta{}, false
+		}
 		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "RepositoryNotFoundException",
 			"The repository with name '"+name+"' does not exist in the registry with id '"+registryID+"'.", readOnly, eventID, verified)
 		return ecrRepositoryMeta{}, false
@@ -336,7 +358,7 @@ func (s *Server) ecrDescribeRepositories(
 ) {
 	names := ecrRepositoryNames(params)
 	if len(names) == 1 {
-		meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, names[0], ecrRegistryID(params, verified))
+		meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, names[0], ecrRegistryID(params, verified), catalog.ActionECRDescribeRepositories)
 		if !ok {
 			return
 		}
@@ -434,7 +456,7 @@ func (s *Server) ecrDeleteRepository(
 	params map[string]any,
 ) {
 	name := ecrRepositoryName(params)
-	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified))
+	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified), catalog.ActionECRDeleteRepository)
 	if !ok {
 		return
 	}
@@ -503,7 +525,7 @@ func (s *Server) ecrGetRepositoryPolicy(
 	params map[string]any,
 ) {
 	name := ecrRepositoryName(params)
-	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified))
+	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified), catalog.ActionECRGetRepositoryPolicy)
 	if !ok {
 		return
 	}
@@ -548,7 +570,7 @@ func (s *Server) ecrSetRepositoryPolicy(
 	params map[string]any,
 ) {
 	name := ecrRepositoryName(params)
-	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified))
+	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified), catalog.ActionECRSetRepositoryPolicy)
 	if !ok {
 		return
 	}
@@ -568,7 +590,7 @@ func (s *Server) ecrSetRepositoryPolicy(
 			err.Error(), readOnly, eventID, verified)
 		return
 	}
-	if err := s.store.SetRepositoryPolicy(verified.AccountID, name, policy); err != nil {
+	if err := s.store.SetRepositoryPolicy(meta.accountID, name, policy); err != nil {
 		if errors.Is(err, store.ErrRepositoryNotFound) {
 			s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "RepositoryNotFoundException",
 				"The repository with name '"+name+"' does not exist in the registry with id '"+verified.AccountID+"'.", readOnly, eventID, verified)
@@ -578,7 +600,7 @@ func (s *Server) ecrSetRepositoryPolicy(
 			"Unable to set repository policy.", readOnly, eventID, verified)
 		return
 	}
-	payload, err := ecrsvc.SetRepositoryPolicyJSON(name, verified.AccountID, policy)
+	payload, err := ecrsvc.SetRepositoryPolicyJSON(name, meta.accountID, policy)
 	if err != nil {
 		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to build response.", readOnly, eventID, verified)
@@ -598,7 +620,7 @@ func (s *Server) ecrDeleteRepositoryPolicy(
 	params map[string]any,
 ) {
 	name := ecrRepositoryName(params)
-	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified))
+	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified), catalog.ActionECRDeleteRepositoryPolicy)
 	if !ok {
 		return
 	}
@@ -607,7 +629,7 @@ func (s *Server) ecrDeleteRepositoryPolicy(
 			"User is not authorized to perform ecr:DeleteRepositoryPolicy.", readOnly, eventID, verified)
 		return
 	}
-	if err := s.store.DeleteRepositoryPolicy(verified.AccountID, name); errors.Is(err, store.ErrRepositoryNotFound) {
+	if err := s.store.DeleteRepositoryPolicy(meta.accountID, name); errors.Is(err, store.ErrRepositoryNotFound) {
 		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "RepositoryNotFoundException",
 			"The repository with name '"+name+"' does not exist in the registry with id '"+verified.AccountID+"'.", readOnly, eventID, verified)
 		return
@@ -616,7 +638,7 @@ func (s *Server) ecrDeleteRepositoryPolicy(
 			"Unable to delete repository policy.", readOnly, eventID, verified)
 		return
 	}
-	payload, err := ecrsvc.DeleteRepositoryPolicyJSON(name, verified.AccountID)
+	payload, err := ecrsvc.DeleteRepositoryPolicyJSON(name, meta.accountID)
 	if err != nil {
 		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to build response.", readOnly, eventID, verified)
@@ -636,11 +658,11 @@ func (s *Server) ecrGetDownloadUrlForLayer(
 	params map[string]any,
 ) {
 	name := ecrRepositoryName(params)
-	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified))
+	action := ecrLayerReadAction()
+	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified), action)
 	if !ok {
 		return
 	}
-	action := ecrLayerReadAction()
 	if !s.authorizeECR(verified, action, meta.repo.ARN, meta.policy) {
 		s.writeECRError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
 			"User is not authorized to perform "+action+".", readOnly, eventID, verified)
@@ -670,7 +692,7 @@ func (s *Server) ecrGetDownloadUrlForLayer(
 			"The specified layer is not available in the repository.", readOnly, eventID, verified)
 		return
 	}
-	token, _, err := s.store.IssueAuthorizationToken(meta.accountID, verified.Principal.ARN(), ecrLayerDownloadTokenTTL)
+	token, _, err := s.store.IssueScopedAuthorizationToken(meta.accountID, verified.Principal.ARN(), name, digest, ecrLayerDownloadTokenTTL)
 	if err != nil || strings.TrimSpace(token) == "" {
 		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to issue layer download token.", readOnly, eventID, verified)
@@ -809,7 +831,7 @@ func (s *Server) ecrPutImage(
 	params map[string]any,
 ) {
 	name := ecrRepositoryName(params)
-	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified))
+	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified), catalog.ActionECRPutImage)
 	if !ok {
 		return
 	}
@@ -840,7 +862,14 @@ func (s *Server) ecrPutImage(
 			"The specified layer is not available in the repository.", readOnly, eventID, verified)
 		return
 	}
-	relPath, err := registryManifestRelPath(verified.AccountID, name, digest)
+	// The digest must describe the manifest bytes, as on the registry v2 path.
+	// Otherwise a caller could bind tags to content that was never hashed.
+	if computed := digestpkg.SHA256.FromBytes([]byte(manifestBody)).String(); computed != digest {
+		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "InvalidParameterException",
+			"imageDigest does not match imageManifest.", readOnly, eventID, verified)
+		return
+	}
+	relPath, err := registryManifestRelPath(meta.accountID, name, digest)
 	if err != nil {
 		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "InvalidParameterException",
 			"imageDigest is invalid.", readOnly, eventID, verified)
@@ -866,7 +895,7 @@ func (s *Server) ecrPutImage(
 	if strings.TrimSpace(tag) != "" {
 		tags = []string{strings.TrimSpace(tag)}
 	}
-	img, err := s.store.PutImage(verified.AccountID, name, digest, tags, relPath)
+	img, err := s.store.PutImage(meta.accountID, name, digest, tags, relPath)
 	if errors.Is(err, store.ErrRepositoryNotFound) {
 		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "RepositoryNotFoundException",
 			"The repository with name '"+name+"' does not exist in the registry with id '"+verified.AccountID+"'.", readOnly, eventID, verified)
@@ -897,7 +926,7 @@ func (s *Server) ecrListImages(
 	params map[string]any,
 ) {
 	name := ecrRepositoryName(params)
-	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified))
+	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified), catalog.ActionECRListImages)
 	if !ok {
 		return
 	}
@@ -937,7 +966,7 @@ func (s *Server) ecrBatchGetImage(
 	params map[string]any,
 ) {
 	name := ecrRepositoryName(params)
-	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified))
+	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified), catalog.ActionECRBatchGetImage)
 	if !ok {
 		return
 	}
@@ -984,7 +1013,7 @@ func (s *Server) ecrBatchDeleteImage(
 	params map[string]any,
 ) {
 	name := ecrRepositoryName(params)
-	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified))
+	meta, ok := s.ecrRepositoryMetaOrErr(w, r, body, requestID, eventID, verified, readOnly, name, ecrRegistryID(params, verified), catalog.ActionECRBatchDeleteImage)
 	if !ok {
 		return
 	}
@@ -994,7 +1023,7 @@ func (s *Server) ecrBatchDeleteImage(
 		return
 	}
 	digests, tags := ecrImageIDs(params)
-	images, err := s.store.BatchGetImage(verified.AccountID, name, digests, tags)
+	images, err := s.store.BatchGetImage(meta.accountID, name, digests, tags)
 	if errors.Is(err, store.ErrRepositoryNotFound) {
 		s.writeECRError(w, r, body, requestID, http.StatusBadRequest, "RepositoryNotFoundException",
 			"The repository with name '"+name+"' does not exist in the registry with id '"+verified.AccountID+"'.", readOnly, eventID, verified)
@@ -1005,11 +1034,12 @@ func (s *Server) ecrBatchDeleteImage(
 			"Unable to resolve images for delete.", readOnly, eventID, verified)
 		return
 	}
-	if err := s.store.BatchDeleteImage(verified.AccountID, name, digests, tags); err != nil {
+	if err := s.store.BatchDeleteImage(meta.accountID, name, digests, tags); err != nil {
 		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
 			"Unable to batch delete images.", readOnly, eventID, verified)
 		return
 	}
+	s.dropDeletedImageBytes(meta.accountID, name, images)
 	payload, err := ecrsvc.BatchDeleteImageJSON(images)
 	if err != nil {
 		s.writeECRError(w, r, body, requestID, http.StatusInternalServerError, "InternalFailure",
@@ -1018,6 +1048,50 @@ func (s *Server) ecrBatchDeleteImage(
 	}
 	s.writeECROK(w, requestID, payload)
 	s.writeSuccessAudit(r, requestID, eventID, verified, ecrEventSource, "BatchDeleteImage", readOnly)
+}
+
+// dropDeletedImageBytes removes the manifest file for each deleted image and
+// drops blob associations that no remaining image in the repository still names.
+func (s *Server) dropDeletedImageBytes(accountID, repoName string, deleted []store.Image) {
+	stillUsed := map[string]struct{}{}
+	if left, err := s.store.ListImages(accountID, repoName); err == nil {
+		for _, img := range left {
+			for _, digest := range s.manifestDigestsOnDisk(accountID, repoName, img.ImageDigest) {
+				stillUsed[digest] = struct{}{}
+			}
+		}
+	}
+	for _, img := range deleted {
+		referenced := s.manifestDigestsOnDisk(accountID, repoName, img.ImageDigest)
+		rel, err := registryManifestRelPath(accountID, repoName, img.ImageDigest)
+		if err == nil {
+			if abs, absErr := validate.ResolveUnderRoot(s.cfg.DataRoot, rel); absErr == nil {
+				_ = os.Remove(abs)
+			}
+		}
+		for _, digest := range referenced {
+			if _, ok := stillUsed[digest]; ok {
+				continue
+			}
+			_ = s.store.ForgetRepositoryBlob(accountID, repoName, digest)
+		}
+	}
+}
+
+func (s *Server) manifestDigestsOnDisk(accountID, repoName, digest string) []string {
+	rel, err := registryManifestRelPath(accountID, repoName, digest)
+	if err != nil {
+		return nil
+	}
+	abs, err := validate.ResolveUnderRoot(s.cfg.DataRoot, rel)
+	if err != nil {
+		return nil
+	}
+	body, err := os.ReadFile(abs)
+	if err != nil {
+		return nil
+	}
+	return manifestReferencedDigests(body)
 }
 
 // Lab tag APIs: Terraform provider refresh calls ListTagsForResource after CreateRepository.

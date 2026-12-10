@@ -45,6 +45,15 @@ func (s *Server) s3PutBucketLogging(w http.ResponseWriter, r *http.Request, body
 		cfg.Enabled = true
 		cfg.TargetBucket = strings.TrimSpace(status.LoggingEnabled.TargetBucket)
 		cfg.TargetPrefix = strings.TrimSpace(status.LoggingEnabled.TargetPrefix)
+		// Reject a prefix that could not produce a valid object key, so a bad
+		// prefix fails at configure time instead of silently dropping every log.
+		if cfg.TargetPrefix != "" {
+			if _, keyErr := store.SanitizeObjectKey(cfg.TargetPrefix + "probe"); keyErr != nil {
+				s.writeS3Error(w, r, requestID, eventID, verified, readOnly, http.StatusBadRequest, "InvalidArgument",
+					"TargetPrefix is not a valid object key prefix", "PutBucketLogging")
+				return
+			}
+		}
 	}
 	if err := s.store.PutBucketLogging(ref.accountID, bucket, cfg); err != nil {
 		if errors.Is(err, store.ErrNoSuchBucket) {

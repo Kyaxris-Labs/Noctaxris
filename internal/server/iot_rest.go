@@ -125,6 +125,28 @@ func isIoTDeviceDeniedControlAction(action string) bool {
 	}
 }
 
+// iotRESTScopeAllows binds each data-plane path to the signing name that
+// owns it. A control-plane iot scope does not read shadows, jobs, or retained
+// messages, and a jobs scope does not publish or read shadows.
+func iotRESTScopeAllows(path string, verified *authn.Verified) bool {
+	if verified == nil {
+		return false
+	}
+	svc := strings.ToLower(strings.TrimSpace(verified.Service))
+	switch {
+	case isIoTJobsDataPath(path):
+		return svc == "iot-jobs-data" || svc == "iotjobsdata"
+	case isIoTGetRetainedMessageRESTPath(path) || isIoTListNamedShadowsPath(path):
+		// iotdevicegateway is the device data-plane signer. Control-plane iot
+		// is not admitted on these reads.
+		return svc == "iotdata" || svc == "iot-data" || svc == "data.iot" || svc == "iotdevicegateway"
+	case isIoTShadowRESTPath(path) || isIoTPublishRESTPath(path):
+		return svc == "iotdata" || svc == "iot-data" || svc == "data.iot" || svc == "iotdevicegateway"
+	default:
+		return false
+	}
+}
+
 func isIoTDataPlaneSigV4Service(verified *authn.Verified) bool {
 	if verified == nil {
 		return false
@@ -143,14 +165,14 @@ func isIoTRESTAfterAuth(r *http.Request, verified *authn.Verified) bool {
 		return false
 	}
 	if isIoTDataPlaneRESTPath(r.URL.Path) {
-		return isIoTDataPlaneSigV4Service(verified)
+		return iotRESTScopeAllows(r.URL.Path, verified)
 	}
 	if isIoTDescribeEndpointPath(r.URL.Path) && r.Method == http.MethodGet {
 		svc := ""
 		if verified != nil {
 			svc = strings.ToLower(verified.Service)
 		}
-		return svc == "iot" || strings.HasPrefix(svc, "iot")
+		return svc == "iot"
 	}
 	return false
 }

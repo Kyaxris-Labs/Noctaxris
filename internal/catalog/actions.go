@@ -302,6 +302,10 @@ const (
 	ActionDynamoDBUntagResource             = "dynamodb:UntagResource"
 	ActionDynamoDBExecuteStatement          = "dynamodb:ExecuteStatement"
 	ActionDynamoDBBatchExecuteStatement     = "dynamodb:BatchExecuteStatement"
+	ActionDynamoDBPartiQLDelete             = "dynamodb:PartiQLDelete"
+	ActionDynamoDBPartiQLInsert             = "dynamodb:PartiQLInsert"
+	ActionDynamoDBPartiQLSelect             = "dynamodb:PartiQLSelect"
+	ActionDynamoDBPartiQLUpdate             = "dynamodb:PartiQLUpdate"
 )
 
 // DynamoDB Streams lab actions.
@@ -956,6 +960,7 @@ const (
 	ActionAPIGatewayDeleteMethod       = "apigateway:DeleteMethod"
 	ActionAPIGatewayPutIntegration     = "apigateway:PutIntegration"
 	ActionAPIGatewayGetIntegration     = "apigateway:GetIntegration"
+	ActionAPIGatewayTestInvokeMethod   = "apigateway:TestInvokeMethod"
 	ActionAPIGatewayCreateDeployment   = "apigateway:CreateDeployment"
 	ActionAPIGatewayCreateStage        = "apigateway:CreateStage"
 	ActionAPIGatewayGetStage           = "apigateway:GetStage"

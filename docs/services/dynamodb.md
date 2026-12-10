@@ -30,6 +30,10 @@ DynamoDB uses `EvaluateDynamoDB` via `authorizeDataplaneOR` with the table owner
 
 Pass a full table ARN as `TableName` for cross-account `GetItem` and similar item APIs. SSE-KMS tables resolve the CMK under the table owner account and require `kms:Decrypt` via EvaluateKMS (identity plus key policy), matching S3 SSE-KMS. Item DEK seal/unseal and KMS authz bind EncryptionContext `aws:dynamodb:tableName` and `aws:dynamodb:subscriberId` (table owner account id). `CreateTable` / `UpdateTable` that enable SSE-KMS also require caller `kms:DescribeKey` and `kms:CreateGrant` on that CMK with the same context (deny attach when the key policy lacks Allow). `PutResourcePolicy` requires every statement to name a `Principal`.
 
+PartiQL authorizes the statement's own IAM action, matching the AWS service authorization table where `ExecuteStatement` is not an IAM action: `INSERT` requires `dynamodb:PartiQLInsert`, `SELECT` requires `dynamodb:PartiQLSelect`, `UPDATE` requires `dynamodb:PartiQLUpdate`, and `DELETE` requires `dynamodb:PartiQLDelete`. The same applies to each statement inside `BatchExecuteStatement`. The denial names the PartiQL action that failed.
+
+A table that does not exist is not distinguishable from a table the caller may not act on. A missing table is authorized against the table ARN built from `TableName` (or the full ARN when one was given, including its account segment), then reported as `ResourceNotFoundException` or `AccessDeniedException`. A resource-policy API that receives a full `ResourceArn` addresses the table in that ARN's account.
+
 ### Transactions notes
 
 `TransactWriteItems` and `TransactGetItems` run against same-account lab tables only (cross-account table ARNs fail closed). Writes are all-or-nothing in a SQLite transaction; failed `ConditionCheck`, failed `ConditionExpression` on `Put`/`Delete`/`Update`, or duplicate primary keys in one request return `TransactionCanceledException` with `CancellationReasons`. Lab cap is 25 actions (AWS allows 100).
@@ -160,6 +164,8 @@ aws dynamodb execute-statement \
   --parameters '[{"S":"1"}]' \
   --endpoint-url "$EP"
 ```
+
+A limited principal needs the PartiQL action for the statement kind, not `dynamodb:ExecuteStatement` (which is not an IAM action in AWS): `dynamodb:PartiQLInsert`, `dynamodb:PartiQLSelect`, `dynamodb:PartiQLUpdate`, and `dynamodb:PartiQLDelete`. Root smoke needs no extra policy.
 
 ## Not yet / deferred
 

@@ -483,6 +483,9 @@ func (c *Client) registerEC2IMDSMeta(ctx context.Context, clientIP string, meta 
 		return fmt.Errorf("compute: ec2 imds register inspect: %w", err)
 	}
 	insp := inspRes.Container
+	if err := c.clearEC2IMDSFile(ctx, insp.ID, ip); err != nil {
+		return err
+	}
 	path := ec2IMDSDocRoot + "/" + ip + ".json"
 	res, err := c.Exec(ctx, ExecOpts{
 		ContainerID: insp.ID,
@@ -500,6 +503,28 @@ func (c *Client) registerEC2IMDSMeta(ctx context.Context, clientIP string, meta 
 	}
 	if res.ExitCode != 0 {
 		return fmt.Errorf("compute: ec2 imds register exit %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	return nil
+}
+
+// clearEC2IMDSFile removes the role document for one instance address so a
+// later container on that address cannot read the previous role.
+func (c *Client) clearEC2IMDSFile(ctx context.Context, sidecarID, clientIP string) error {
+	ip := strings.TrimSpace(clientIP)
+	if ip == "" || strings.ContainsAny(ip, "/\\") || strings.Contains(ip, "..") {
+		return fmt.Errorf("compute: ec2 imds client IP is required")
+	}
+	path := ec2IMDSDocRoot + "/" + ip + ".json"
+	res, err := c.Exec(ctx, ExecOpts{
+		ContainerID: sidecarID,
+		Cmd:         []string{"/bin/sh", "-c", `rm -f "$NOCTAXRIS_IMDS_PATH"`},
+		Env:         []string{"NOCTAXRIS_IMDS_PATH=" + path},
+	})
+	if err != nil {
+		return fmt.Errorf("compute: ec2 imds clear exec: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("compute: ec2 imds clear exit %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 	return nil
 }

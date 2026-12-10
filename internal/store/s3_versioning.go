@@ -330,6 +330,37 @@ func (s *Store) GetObjectVersion(accountID, bucket, key, versionID string) (Obje
 	return meta, vid, data, nil
 }
 
+// ObjectVersionCannedACL returns the canned ACL stored with a specific object
+// version. Anonymous reads authorize against the version being served, not the
+// current object, so an older private version cannot ride a public latest one.
+func (s *Store) ObjectVersionCannedACL(accountID, bucket, key, versionID string) (string, error) {
+	key, err := SanitizeObjectKey(key)
+	if err != nil {
+		return "", err
+	}
+	versionID = strings.TrimSpace(versionID)
+	if versionID == "" {
+		head, herr := s.HeadObject(accountID, bucket, key)
+		if herr != nil {
+			return "", herr
+		}
+		return head.CannedACL, nil
+	}
+	var acl string
+	err = s.db.QueryRow(
+		`SELECT COALESCE(canned_acl, 'private') FROM s3_object_versions
+		 WHERE account_id = ? AND bucket = ? AND key = ? AND version_id = ?`,
+		accountID, bucket, key, versionID,
+	).Scan(&acl)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNoSuchKey
+	}
+	if err != nil {
+		return "", fmt.Errorf("object version acl: %w", err)
+	}
+	return normalizeCannedACL(acl), nil
+}
+
 // ListObjectVersions returns versions for a bucket, optionally filtered by prefix.
 func (s *Store) ListObjectVersions(accountID, bucket, prefix string) ([]ObjectVersion, error) {
 	if _, err := s.GetBucket(accountID, bucket); err != nil {
@@ -340,8 +371,8 @@ func (s *Store) ListObjectVersions(accountID, bucket, prefix string) ([]ObjectVe
 	          FROM s3_object_versions WHERE account_id = ? AND bucket = ?`
 	args := []any{accountID, bucket}
 	if prefix != "" {
-		query += ` AND key LIKE ?`
-		args = append(args, prefix+"%")
+		query += ` AND key LIKE ? ESCAPE '\'`
+		args = append(args, escapeLikePrefix(prefix))
 	}
 	query += ` ORDER BY key, last_modified DESC, version_id`
 	rows, err := s.db.Query(query, args...)

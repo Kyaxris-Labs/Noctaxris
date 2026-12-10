@@ -26,6 +26,13 @@ type KMSRequest struct {
 func EvaluateKMS(req KMSRequest) Decision {
 	if req.KeyPolicyDoc == "" && !req.GrantSatisfied {
 		if req.Caller.Resource == "*" {
+			// Account-level calls have no key policy. Identity Deny and a
+			// catalog-unknown key still deny, including for root. Allow keeps
+			// the root short-circuit.
+			denyHit, _, unknown := policyEffectHits(req.Caller, req.IdentityDocs)
+			if denyHit || unknown {
+				return Deny
+			}
 			return Evaluate(req.Caller, req.IdentityDocs)
 		}
 		return Deny

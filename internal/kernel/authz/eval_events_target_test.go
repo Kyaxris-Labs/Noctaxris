@@ -43,8 +43,8 @@ func TestEventTargetResourcePolicyAllowsServicePrincipal(t *testing.T) {
 	}
 }
 
-func TestEventTargetResourcePolicyAllowsAccountRoot(t *testing.T) {
-	if !authz.EventTargetResourcePolicyAllows(
+func TestEventTargetResourcePolicyRejectsAccountRoot(t *testing.T) {
+	if authz.EventTargetResourcePolicyAllows(
 		eventsQueuePolicyRoot(testEventsAccount),
 		"sqs:SendMessage",
 		testQueueARN,
@@ -52,7 +52,7 @@ func TestEventTargetResourcePolicyAllowsAccountRoot(t *testing.T) {
 		testEventsAccount,
 		nil,
 	) {
-		t.Fatal("expected account root allow")
+		t.Fatal("account root must not authorize service delivery")
 	}
 }
 

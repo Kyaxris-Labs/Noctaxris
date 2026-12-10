@@ -205,6 +205,34 @@ func (s *Server) authorizeLambda(verified *authn.Verified, action, resource, res
 	return s.authorizeLambdaWithKeys(verified, action, resource, resourcePolicy, nil)
 }
 
+// writeLambdaMissingFunctionError writes the single error a caller sees when a
+// function name does not resolve. A caller with no permission on that function
+// ARN gets AccessDenied; everyone else gets ResourceNotFound.
+func (s *Server) writeLambdaMissingFunctionError(
+	w http.ResponseWriter,
+	r *http.Request,
+	body []byte,
+	requestID, eventID string,
+	verified *authn.Verified,
+	readOnly bool,
+	accountID, name, action string,
+) {
+	if strings.TrimSpace(accountID) == "" {
+		accountID = verified.AccountID
+	}
+	region := verified.Region
+	if region == "" {
+		region = store.DefaultLambdaRegion
+	}
+	if !s.authorizeLambda(verified, action, store.FunctionARN(accountID, region, name), "") {
+		s.writeLambdaError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+			"User is not authorized to perform "+action+".", readOnly, eventID, verified)
+		return
+	}
+	s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
+		"Function not found.", readOnly, eventID, verified)
+}
+
 func (s *Server) authorizeLambdaWithKeys(verified *authn.Verified, action, resource, resourcePolicy string, extraKeys map[string]string) bool {
 	resourceAccountID := resourceAccountIDFromARN(resource)
 	if resourceAccountID == "" {
@@ -392,7 +420,9 @@ func (s *Server) lambdaZipFromContent(params map[string]any) ([]byte, error) {
 	return nil, errors.New("Content.ZipFile is required")
 }
 
-func (s *Server) lambdaZipFromCode(params map[string]any, accountID string) ([]byte, error) {
+var errLambdaS3GetDenied = errors.New("s3:GetObject denied")
+
+func (s *Server) lambdaZipFromCode(params map[string]any, accountID string, verified *authn.Verified) ([]byte, error) {
 	code, _ := params["Code"].(map[string]any)
 	if code == nil {
 		// UpdateFunctionCode puts ZipFile at the top level.
@@ -407,6 +437,9 @@ func (s *Server) lambdaZipFromCode(params map[string]any, accountID string) ([]b
 	bucket, _ := code["S3Bucket"].(string)
 	key, _ := code["S3Key"].(string)
 	if bucket != "" && key != "" {
+		if verified == nil || !s.authorize(verified, catalog.ActionS3GetObject, store.ObjectARN(bucket, key)) {
+			return nil, errLambdaS3GetDenied
+		}
 		_, data, err := s.store.GetObject(accountID, bucket, key)
 		if err != nil {
 			return nil, err
@@ -538,7 +571,12 @@ func (s *Server) lambdaCreateFunction(
 			return
 		}
 	} else {
-		zipBytes, err = s.lambdaZipFromCode(params, verified.AccountID)
+		zipBytes, err = s.lambdaZipFromCode(params, verified.AccountID, verified)
+		if errors.Is(err, errLambdaS3GetDenied) {
+			s.writeLambdaError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+				"User is not authorized to perform s3:GetObject on the function code.", readOnly, eventID, verified)
+			return
+		}
 		if err != nil {
 			s.writeLambdaError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
 				"Code.ZipFile is required and must be valid base64.", readOnly, eventID, verified)
@@ -636,8 +674,7 @@ func (s *Server) lambdaGetFunction(
 	}
 	base, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaGetFunction)
 		return
 	}
 	if err != nil {
@@ -689,8 +726,7 @@ func (s *Server) lambdaDeleteFunction(
 	}
 	fn, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaDeleteFunction)
 		return
 	}
 	if err != nil {
@@ -767,8 +803,7 @@ func (s *Server) lambdaUpdateFunctionCode(
 	}
 	fn, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaUpdateFunctionCode)
 		return
 	}
 	if err != nil {
@@ -796,7 +831,12 @@ func (s *Server) lambdaUpdateFunctionCode(
 		}
 		updated, err = s.store.UpdateFunctionImageCode(verified.AccountID, name, imageURI)
 	} else {
-		zipBytes, zipErr := s.lambdaZipFromCode(params, verified.AccountID)
+		zipBytes, zipErr := s.lambdaZipFromCode(params, verified.AccountID, verified)
+		if errors.Is(zipErr, errLambdaS3GetDenied) {
+			s.writeLambdaError(w, r, body, requestID, http.StatusForbidden, "AccessDeniedException",
+				"User is not authorized to perform s3:GetObject on the function code.", readOnly, eventID, verified)
+			return
+		}
 		if zipErr != nil {
 			s.writeLambdaError(w, r, body, requestID, http.StatusBadRequest, "ValidationException",
 				"ZipFile is required and must be valid base64.", readOnly, eventID, verified)
@@ -842,8 +882,7 @@ func (s *Server) lambdaUpdateFunctionConfiguration(
 	}
 	fn, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaUpdateFunctionConfiguration)
 		return
 	}
 	if err != nil {
@@ -957,8 +996,7 @@ func (s *Server) lambdaPublishVersion(
 	}
 	base, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaPublishVersion)
 		return
 	}
 	if err != nil {
@@ -1004,8 +1042,7 @@ func (s *Server) lambdaGetFunctionCodeSigningConfig(
 	}
 	base, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaGetFunctionCodeSigningConfig)
 		return
 	}
 	if err != nil {
@@ -1047,8 +1084,7 @@ func (s *Server) lambdaPutFunctionEventInvokeConfig(
 	}
 	fn, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaPutFunctionEventInvokeConfig)
 		return
 	}
 	if err != nil {
@@ -1095,8 +1131,7 @@ func (s *Server) lambdaGetFunctionEventInvokeConfig(
 	}
 	fn, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaGetFunctionEventInvokeConfig)
 		return
 	}
 	if err != nil {
@@ -1136,8 +1171,7 @@ func (s *Server) lambdaDeleteFunctionEventInvokeConfig(
 	}
 	fn, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaDeleteFunctionEventInvokeConfig)
 		return
 	}
 	if err != nil {
@@ -1176,8 +1210,7 @@ func (s *Server) lambdaListVersionsByFunction(
 	}
 	base, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaListVersionsByFunction)
 		return
 	}
 	if err != nil {
@@ -1234,8 +1267,7 @@ func (s *Server) lambdaListTags(
 	}
 	base, err := s.store.GetFunction(accountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, accountID, name, catalog.ActionLambdaListTags)
 		return
 	}
 	if err != nil {
@@ -1314,8 +1346,7 @@ func (s *Server) lambdaCreateAlias(
 	}
 	base, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaCreateAlias)
 		return
 	}
 	if err != nil {
@@ -1380,8 +1411,7 @@ func (s *Server) lambdaUpdateAlias(
 	}
 	base, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaUpdateAlias)
 		return
 	}
 	if err != nil {
@@ -1434,8 +1464,7 @@ func (s *Server) lambdaDeleteAlias(
 	}
 	base, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaDeleteAlias)
 		return
 	}
 	if err != nil {
@@ -1486,8 +1515,7 @@ func (s *Server) lambdaGetAlias(
 	}
 	base, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaGetAlias)
 		return
 	}
 	if err != nil {
@@ -1538,8 +1566,7 @@ func (s *Server) lambdaListAliases(
 	}
 	base, err := s.store.GetFunction(verified.AccountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, verified.AccountID, name, catalog.ActionLambdaListAliases)
 		return
 	}
 	if err != nil {
@@ -1968,8 +1995,7 @@ func (s *Server) lambdaInvoke(
 	}
 	base, err := s.store.GetFunction(accountID, name)
 	if errors.Is(err, store.ErrNoSuchFunction) || errors.Is(err, store.ErrInvalidFunctionName) {
-		s.writeLambdaError(w, r, body, requestID, http.StatusNotFound, "ResourceNotFoundException",
-			"Function not found.", readOnly, eventID, verified)
+		s.writeLambdaMissingFunctionError(w, r, body, requestID, eventID, verified, readOnly, accountID, name, catalog.ActionLambdaInvoke)
 		return
 	}
 	if err != nil {

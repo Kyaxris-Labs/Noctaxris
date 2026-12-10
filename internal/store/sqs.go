@@ -374,8 +374,8 @@ func (s *Store) GetQueueByURL(queueURL string) (Queue, error) {
 func (s *Store) ListQueues(accountID, prefix string) ([]Queue, error) {
 	rows, err := s.db.Query(
 		`SELECT account_id, queue_name, queue_url, queue_arn, attributes_json, creation_date
-		 FROM sqs_queues WHERE account_id = ? AND queue_name LIKE ? ORDER BY queue_name`,
-		accountID, prefix+"%",
+		 FROM sqs_queues WHERE account_id = ? AND queue_name LIKE ? ESCAPE '\' ORDER BY queue_name`,
+		accountID, escapeLikePrefix(prefix),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list queues: %w", err)

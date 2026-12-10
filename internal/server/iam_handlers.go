@@ -32,6 +32,18 @@ func (s *Server) handleIAM(
 	}
 	params := requestParams(r, body)
 	accountID := verified.AccountID
+	// User tag APIs require UserName. Validate it before authorization so a
+	// malformed request never authorizes against a wildcard resource.
+	switch action {
+	case catalog.ActionIAMTagUser, "TagUser",
+		catalog.ActionIAMUntagUser, "UntagUser",
+		catalog.ActionIAMListUserTags, "ListUserTags":
+		if strings.TrimSpace(params["UserName"]) == "" {
+			s.writeAWSError(w, requestID, http.StatusBadRequest, "ValidationError",
+				"UserName is required.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+			return
+		}
+	}
 	resource := s.iamRequestResource(accountID, action, params, verified)
 	if !s.authorize(verified, action, resource) {
 		s.writeAWSError(w, requestID, http.StatusForbidden, "AccessDenied",
@@ -390,6 +402,9 @@ func (s *Server) handleIAM(
 		}
 		payload, err = iam.SetDefaultPolicyVersionXML(requestID)
 	case catalog.ActionIAMAttachUserPolicy, "AttachUserPolicy":
+		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verified.AccessKeyID, accountID, params["PolicyArn"], "Policy is in another account.") {
+			return
+		}
 		if err := s.store.AttachUserPolicy(accountID, params["UserName"], params["PolicyArn"]); err != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
 				"Unable to attach user policy.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
@@ -404,6 +419,9 @@ func (s *Server) handleIAM(
 		}
 		payload, err = iam.DetachUserPolicyXML(requestID)
 	case catalog.ActionIAMAttachRolePolicy, "AttachRolePolicy":
+		if s.denyIAMOutsideCaller(w, requestID, readOnly, r, eventID, verified.AccessKeyID, accountID, params["PolicyArn"], "Policy is in another account.") {
+			return
+		}
 		if err := s.store.AttachRolePolicy(accountID, params["RoleName"], params["PolicyArn"]); err != nil {
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
 				"Unable to attach role policy.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
@@ -644,6 +662,13 @@ func (s *Server) handleIAM(
 			trust = params["PolicyDocument"]
 		}
 		if err := s.store.UpdateAssumeRolePolicy(accountID, params["RoleName"], trust); err != nil {
+			// A malformed trust document is a policy error, not a missing role,
+			// so reserve NoSuchEntity for an absent role row.
+			if validate.IsInvalid(err) {
+				s.writeAWSError(w, requestID, http.StatusBadRequest, "MalformedPolicyDocument",
+					"Syntax errors in policy.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+				return
+			}
 			s.writeAWSError(w, requestID, http.StatusNotFound, "NoSuchEntity",
 				"Role not found.", readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
 			return
@@ -717,7 +742,7 @@ func (s *Server) handleIAM(
 		}
 		payload, err = iam.ListUserTagsXML(tags, requestID)
 	default:
-		identityPayload, identityHandled, identityErr := s.handleIAMIdentity(w, r, params, requestID, eventID, action, accountID, verified.AccessKeyID, readOnly)
+		identityPayload, identityHandled, identityErr := s.handleIAMIdentity(w, r, params, requestID, eventID, action, accountID, verified, readOnly)
 		if identityErr != nil {
 			if errors.Is(identityErr, errHandled) {
 				return

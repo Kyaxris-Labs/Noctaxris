@@ -117,6 +117,34 @@ func TestEvaluateResourceAccessMatrix(t *testing.T) {
 	}
 }
 
+func TestEvaluateResourceAccessRootHonorsIdentityDeny(t *testing.T) {
+	const (
+		account  = "000000000001"
+		action   = "s3:GetObject"
+		resource = "arn:aws:s3:::lab/a.txt"
+	)
+	// Root short-circuits the identity Allow, but an explicit identity Deny and
+	// a catalog-unknown condition key must still deny root on the OR path, the
+	// same way denyScanFull does on the full control-plane path.
+	root := authz.RequestContext{
+		Principal: identity.RootPrincipal(account, "AKIAROOT"),
+		Action:    action,
+		Resource:  resource,
+	}
+	identityDeny := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:GetObject","Resource":"*"}]}`
+
+	if got := authz.EvaluateResourceAccess(authz.ResourceAccessRequest{
+		Caller: root, ResourceAccountID: account,
+	}); got != authz.Allow {
+		t.Fatalf("root with no identity docs got %v, want Allow", got)
+	}
+	if got := authz.EvaluateResourceAccess(authz.ResourceAccessRequest{
+		Caller: root, IdentityDocs: []string{identityDeny}, ResourceAccountID: account,
+	}); got != authz.Deny {
+		t.Fatalf("root with identity Deny got %v, want Deny", got)
+	}
+}
+
 func TestEvaluateResourceAccessAccountRootIsNotDirectGrant(t *testing.T) {
 	const (
 		account  = "000000000001"

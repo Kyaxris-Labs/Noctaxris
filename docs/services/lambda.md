@@ -45,6 +45,10 @@ Lambda configure APIs use identity `EvaluateFull` plus `CheckPassRole` (caller `
 
 `CreateAlias`, `UpdateAlias`, `DeleteAlias`, and `ListAliases` share short names with KMS. Send `X-Amz-Target: AWSLambda.CreateAlias` (and similar) so JSON requests route to Lambda. Query-string `Action=CreateAlias` still maps to KMS.
 
+A function API authorizes before it reports that a function is missing. When a name does not resolve, the caller is authorized against the function ARN and then receives one answer: `AccessDeniedException` when not allowed, `ResourceNotFoundException` when allowed. This covers `GetFunction`, `Invoke`, the version, alias, event-invoke-config, tag, and `AddPermission` APIs, so an unprivileged caller cannot enumerate function names.
+
+`CreateFunction` and `UpdateFunctionCode` load `Code.S3Bucket` / `Code.S3Key` only after `s3:GetObject` Allows on that object. A denied read is `AccessDeniedException` and does not fetch the bytes.
+
 ## How to verify / CLI smoke
 
 Shared Compose and env setup: [index.md](index.md#shared-verification). Compose must include `noctaxris-engine` so sync Invoke can start a nested container. Prefer WSL or Linux against `http://127.0.0.1:4566`.

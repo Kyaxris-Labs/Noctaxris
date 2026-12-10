@@ -38,6 +38,7 @@ type Verified struct {
 	UserName           string
 	IsRoot             bool
 	FederatedUser      string
+	SourceIdentity     string
 }
 
 // ResolvedKey is the credential material returned by KeyLookup.
@@ -52,6 +53,7 @@ type ResolvedKey struct {
 	SessionName        string
 	FederatedUser      string
 	SessionPolicy      string
+	SourceIdentity     string
 	ExpiresAt          time.Time
 	MFAAuthenticated   bool
 	MFAAuthenticatedAt time.Time
@@ -188,6 +190,7 @@ func Verify(r *http.Request, body []byte, now time.Time, skew time.Duration, loo
 		UserName:           cred.UserName,
 		IsRoot:             cred.IsRoot,
 		FederatedUser:      cred.FederatedUser,
+		SourceIdentity:     cred.SourceIdentity,
 	}, nil
 }
 

@@ -17,6 +17,7 @@ HTTP API remains under [apigatewayv2.md](apigatewayv2.md).
 | Authorizer | `CreateAuthorizer`, `GetAuthorizer`, `GetAuthorizers`, `DeleteAuthorizer` (TOKEN / REQUEST Lambda) |
 | Method | `PutMethod`, `GetMethod`, `DeleteMethod` (`authorizationType` NONE, AWS_IAM, CUSTOM, TOKEN, or REQUEST; `authorizerId` + `apiKeyRequired`) |
 | Integration | `PutIntegration` / `GetIntegration` (`AWS_PROXY` Lambda, `MOCK`, or opt-in `HTTP_PROXY` / `VPC_LINK`) |
+| Test invoke | `TestInvokeMethod` (`POST /restapis/{apiId}/resources/{resourceId}/methods/{method}`, the shape the CLI sends; runs the mock integration without a deployment, touches no stage state, non-mock is `BadRequestException`) |
 | Deploy | `CreateDeployment` (optional `stageName` creates/updates stage), `CreateStage`, `GetStage` |
 | API keys | `CreateApiKey`, `GetApiKey`, `GetApiKeys`, `DeleteApiKey` (plaintext value once on create; HMAC at rest) |
 | Usage plans | `CreateUsagePlan`, `GetUsagePlan`, `GetUsagePlans`, `UpdateUsagePlan`, `DeleteUsagePlan`, `CreateUsagePlanKey`, `GetUsagePlanKeys`, `DeleteUsagePlanKey` |
@@ -60,6 +61,8 @@ Without `credentials` on AWS_PROXY (or authorizer credentials), invoke requires 
 ## HTTP_PROXY / VPC_LINK (opt-in)
 
 Default deny on REST and HTTP API. See [configuration.md](../configuration.md) and [security-defaults.md](../security-defaults.md).
+
+REST `HTTP_PROXY` and `VPC_LINK` drop `Authorization` on the upstream request when the value is SigV4 (`AWS4-HMAC-SHA256`). A non-SigV4 `Authorization` value is forwarded. The `x-api-key` check still reads the caller header.
 
 ## REST How to verify / CLI smoke
 

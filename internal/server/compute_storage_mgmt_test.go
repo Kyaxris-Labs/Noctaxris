@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -161,10 +162,12 @@ func TestECRImagePolicyTagMgmt(t *testing.T) {
 		t.Fatalf("GetRepositoryPolicy status=%d body=%q", getPol.Code, getPol.Body.String())
 	}
 
-	digest := "sha256:" + strings.Repeat("ab", 32)
+	manifestBody := `{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json"}`
+	digestSum := sha256.Sum256([]byte(manifestBody))
+	digest := fmt.Sprintf("sha256:%x", digestSum)
 	putImg := mustECRJSON(t, handler, "PutImage", map[string]any{
 		"repositoryName": "mgmt-repo",
-		"imageManifest":  `{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json"}`,
+		"imageManifest":  manifestBody,
 		"imageId":        map[string]any{"imageDigest": digest, "imageTag": "v1"},
 	}, now)
 	if putImg.Code != http.StatusOK {

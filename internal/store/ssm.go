@@ -403,8 +403,8 @@ func (s *Store) GetParametersByPath(accountID, path string, recursive, withDecry
 
 	rows, err := s.db.Query(
 		`SELECT name, arn, param_type, value_plain, value_sealed, sealed, kms_key_id, version, last_modified
-		 FROM ssm_parameters WHERE account_id = ? AND name LIKE ? ORDER BY name`,
-		accountID, prefix+"%",
+		 FROM ssm_parameters WHERE account_id = ? AND name LIKE ? ESCAPE '\' ORDER BY name`,
+		accountID, escapeLikePrefix(prefix),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get parameters by path %s: %w", path, err)
@@ -473,8 +473,8 @@ func (s *Store) DescribeParameters(accountID, namePrefix string) ([]Parameter, e
 	          FROM ssm_parameters WHERE account_id = ?`
 	args := []any{accountID}
 	if prefix != "" {
-		query += ` AND name LIKE ?`
-		args = append(args, prefix+"%")
+		query += ` AND name LIKE ? ESCAPE '\'`
+		args = append(args, escapeLikePrefix(prefix))
 	}
 	query += ` ORDER BY name`
 

@@ -46,10 +46,28 @@ func EvaluateFull(ctx RequestContext, in EvalInputs) Decision {
 		}
 	}
 
-	if len(in.SessionDocs) > 0 {
-		if evaluatePolicies(ctx, in.SessionDocs) != Allow {
-			return Deny
-		}
+	if !sessionSetAllows(ctx, in.SessionDocs) {
+		return Deny
 	}
 	return Allow
+}
+
+// sessionSetAllows intersects session documents. Each document must Allow on
+// its own. Statements inside one document still union, and an explicit Deny
+// in any document denies. An empty list means no session policy is present.
+// SessionSetAllows reports whether every session document Allows the request.
+func SessionSetAllows(ctx RequestContext, docs []string) bool {
+	return sessionSetAllows(ctx, docs)
+}
+
+func sessionSetAllows(ctx RequestContext, docs []string) bool {
+	if len(docs) == 0 {
+		return true
+	}
+	for _, doc := range docs {
+		if evaluatePolicies(ctx, []string{doc}) != Allow {
+			return false
+		}
+	}
+	return true
 }

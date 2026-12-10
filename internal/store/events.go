@@ -106,6 +106,8 @@ type PutEventsEntry struct {
 	Detail       string
 	EventBusName string
 	Time         string
+	// Owner is the account the entry was authorized against. It is not part of the API body.
+	Owner string
 }
 
 // PutEventsResultEntry is the per-entry PutEvents outcome.
@@ -808,7 +810,7 @@ func (s *Store) recordEventRuleMatch(entryID, ruleARN, targetARN, targetID, crea
 // deliverEventTarget fans out a matched event to supported targets.
 // Callers must authorize delivery first via eventTargetDeliveryAuthorized.
 // Without RoleArn, delivery requires the target resource policy to Allow
-// events.amazonaws.com or the account root for the target action (best-effort skip).
+// events.amazonaws.com for the target action (best-effort skip).
 // With RoleArn, PassRole is enforced at PutTargets and delivery mints a role session
 // then requires the role identity policies to Allow the target action.
 // Constant Input overrides the envelope. Otherwise InputTransformer, then InputPath.
@@ -1069,7 +1071,7 @@ func (s *Store) eventTargetDeliveryAuthorized(accountID, ruleARN string, tgt Eve
 	}
 	roleARN := strings.TrimSpace(tgt.RoleARN)
 	// Without RoleArn: SQS/Lambda/SNS/Logs/Kinesis/SFN deliver only when the destination
-	// resource policy Allows events.amazonaws.com (or account root) with SourceArn keys.
+	// resource policy Allows events.amazonaws.com with SourceArn keys.
 	// Empty/missing policy skips delivery (fail-closed; not an open proxy).
 	if roleARN == "" {
 		if eventTargetRequiresRoleARN(arn) {

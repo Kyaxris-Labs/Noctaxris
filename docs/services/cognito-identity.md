@@ -24,7 +24,11 @@ Management calls require SigV4 for service `cognito-identity` and identity `Eval
 
 `Logins` accepts one key, the Cognito user-pool issuer (`http://127.0.0.1:4566/cognito-idp/<region>/<userPoolId>`), and one ID token. The token is checked with the in-process JWKS for that user pool. Unknown provider keys, a bad signature, an access token, a client id mismatch, or a token from a different user pool are `NotAuthorizedException`. A valid token binds the identity id to the token `sub` and mints the authenticated role on that identity's pool. A missing authenticated role is `InvalidIdentityPoolConfigurationException`.
 
+A linked user-pool provider with no `ClientId` accepts no audience. The audience check matches only a stored client id, so a provider link that omits `ClientId` fails closed instead of accepting a token minted for another app client. Set `ClientId` on the provider to accept that client's tokens.
+
 Minted keys use the `ASIA` prefix. `GetCallerIdentity` for that key is an assumed-role session for the identity pool role.
+
+`GetCredentialsForIdentity` reloads the role trust before it stores a key. The trust must Allow `cognito-identity.amazonaws.com` with `cognito-identity.amazonaws.com:aud` equal to the identity pool id, `cognito-identity.amazonaws.com:amr` equal to `authenticated` or `unauthenticated`, and `aws:SourceAccount` equal to the pool account.
 
 ## How to verify / CLI smoke
 

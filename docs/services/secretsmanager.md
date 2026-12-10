@@ -29,6 +29,10 @@ Secrets Manager uses `authorizeDataplaneOR` with the shared resource dual-eval h
 
 Plaintext paths also call `EvaluateKMS` on the secret CMK: `kms:Encrypt` for `CreateSecret` / `PutSecretValue` / `RotateSecret`, and `kms:Decrypt` for `GetSecretValue` (identity plus key policy, matching S3/DynamoDB SSE-KMS). Seal/unseal and KMS authz bind EncryptionContext `SecretARN` (secret ARN) and `SecretVersionId` (lab version id string). A secretsmanager Allow alone is not enough when the CMK key policy or caller identity denies KMS. `PutResourcePolicy` requires every statement to name a `Principal` (missing Principal is rejected at put and would match-none at eval).
 
+Every secret API that names a secret authorizes before it reports whether the secret exists, in the same single-error shape as `DescribeSecret`: `GetSecretValue`, `PutSecretValue`, `DeleteSecret`, `RestoreSecret`, `RotateSecret`, `UpdateSecretVersionStage`, the resource-policy APIs, and the tag APIs. A caller without permission on the named secret receives `AccessDeniedException` whether or not the secret exists. `TagResource` and `UntagResource` authorize before an empty tag list is `ValidationException`, so that validation error does not reveal that a secret exists.
+
+A secret ARN whose account segment is not the lookup account resolves to nothing. The name is not looked up under the caller's account, so a foreign ARN cannot address a same-named local secret.
+
 Pass a full secret ARN as `SecretId` for cross-account `GetSecretValue`. Cross-account reads also need the trusting account key policy (and caller identity) to Allow `kms:Decrypt`.
 
 Lambda-backed rotate: PassRole uses service principal `secretsmanager.amazonaws.com` (not `lambda.amazonaws.com`) and sets trust `aws:SourceArn` to the secret ARN. The function execution role typically trusts both so CreateFunction and RotateSecret configure succeed (use a separate trust statement for `secretsmanager.amazonaws.com` when locking SourceArn to the secret). Lab `setSecret` / `testSecret` may no-op when the rotator returns success without updating an external system.

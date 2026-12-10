@@ -11,6 +11,7 @@ import (
 
 	"github.com/Kyaxris-Labs/Noctaxris/internal/catalog"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/authn"
+	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/authz"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/jwtutil"
 	"github.com/Kyaxris-Labs/Noctaxris/internal/kernel/sts"
 	cognitoidentity "github.com/Kyaxris-Labs/Noctaxris/internal/services/cognitoidentity"
@@ -469,7 +470,7 @@ func (s *Server) cognitoIdentityGetCredentials(
 		}
 		roleARN = pool.AuthRoleARN
 	}
-	canonical, okRole := s.canonicalCognitoIdentityRole(pool.AccountID, roleARN)
+	canonical, okRole := s.canonicalCognitoIdentityRole(pool.AccountID, roleARN, pool.IdentityPoolID, len(logins) > 0)
 	if !okRole {
 		s.writeCognitoIdentityError(w, r, body, requestID, http.StatusBadRequest, "InvalidIdentityPoolConfigurationException",
 			"Invalid identity pool configuration. Check assigned IAM roles for this pool.", readOnly, eventID, verified)
@@ -531,13 +532,26 @@ func (s *Server) checkCognitoIdentityPassRole(verified *authn.Verified, sourceAR
 	return nil
 }
 
-func (s *Server) canonicalCognitoIdentityRole(accountID, roleARN string) (string, bool) {
+func (s *Server) canonicalCognitoIdentityRole(accountID, roleARN, poolID string, authenticated bool) (string, bool) {
 	acct, name, ok := sts.ParseRoleARN(strings.TrimSpace(roleARN))
 	if !ok || acct != accountID || name == "" {
 		return "", false
 	}
-	stored, _, err := s.store.GetRole(acct, name)
+	stored, trust, err := s.store.GetRole(acct, name)
 	if err != nil || strings.TrimSpace(stored) == "" {
+		return "", false
+	}
+	amr := "unauthenticated"
+	if authenticated {
+		amr = "authenticated"
+	}
+	// Credential mint is AssumeRoleWithWebIdentity. Re-read the trust so a
+	// later denial is not ignored by the role saved at pool configuration.
+	if !authz.TrustAllowsServiceWithKeys(trust, cognitoIdentityServicePrincipal, map[string]string{
+		"cognito-identity.amazonaws.com:aud": poolID,
+		"cognito-identity.amazonaws.com:amr": amr,
+		"aws:SourceAccount":                  accountID,
+	}) {
 		return "", false
 	}
 	return stored, true
@@ -653,7 +667,13 @@ func cognitoIdentityProviderAccepts(providers []store.CognitoIdentityProvider, k
 		if p.ProviderName != key {
 			continue
 		}
-		if p.ClientID == "" || p.ClientID == aud {
+		// A provider stored without a ClientId does not accept every audience.
+		// The audience must be pinned, so a token minted for an unrelated app
+		// client cannot obtain an identity.
+		if strings.TrimSpace(p.ClientID) == "" {
+			continue
+		}
+		if p.ClientID == aud {
 			return true
 		}
 	}

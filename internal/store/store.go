@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS access_keys (
   status TEXT NOT NULL DEFAULT 'Active',
   session_policy TEXT,
   federated_user TEXT,
+  source_identity TEXT,
   mfa_authenticated INTEGER NOT NULL DEFAULT 0,
   mfa_authenticated_at TEXT,
   last_used_at TEXT,
@@ -347,6 +348,7 @@ type AccessKey struct {
 	SessionName        string
 	FederatedUser      string
 	SessionPolicy      string
+	SourceIdentity     string
 	ExpiresAt          time.Time // zero if none
 	MFAAuthenticated   bool
 	MFAAuthenticatedAt time.Time // zero if MFA not presented
@@ -690,6 +692,7 @@ func (s *Store) migrateSchema() error {
 		`ALTER TABLE access_keys ADD COLUMN status TEXT NOT NULL DEFAULT 'Active'`,
 		`ALTER TABLE access_keys ADD COLUMN session_policy TEXT`,
 		`ALTER TABLE access_keys ADD COLUMN federated_user TEXT`,
+		`ALTER TABLE access_keys ADD COLUMN source_identity TEXT`,
 		`ALTER TABLE policies ADD COLUMN policy_name TEXT`,
 		`ALTER TABLE policies ADD COLUMN account_id TEXT`,
 		`ALTER TABLE policies ADD COLUMN arn TEXT`,
@@ -755,6 +758,8 @@ func (s *Store) migrateSchema() error {
 		`ALTER TABLE s3_object_versions ADD COLUMN sse_kms_context TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE s3_objects ADD COLUMN canned_acl TEXT NOT NULL DEFAULT 'private'`,
 		`ALTER TABLE s3_object_versions ADD COLUMN canned_acl TEXT NOT NULL DEFAULT 'private'`,
+		`ALTER TABLE ecr_auth_tokens ADD COLUMN repo_name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE ecr_auth_tokens ADD COLUMN layer_digest TEXT NOT NULL DEFAULT ''`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_s3_buckets_name ON s3_buckets(name)`,
 	}
 	cache := map[string]map[string]bool{}
@@ -781,6 +786,17 @@ func isNoSuchTableErr(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "no such table")
+}
+
+// escapeLikePrefix makes a user-supplied prefix literal for a SQL LIKE
+// comparison, so a prefix containing % or _ cannot widen the match set. Use
+// with `LIKE ? ESCAPE '\'`. An empty prefix matches every row.
+func escapeLikePrefix(prefix string) string {
+	if prefix == "" {
+		return "%"
+	}
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(prefix) + "%"
 }
 
 func isSafeSQLiteIdent(s string) bool {

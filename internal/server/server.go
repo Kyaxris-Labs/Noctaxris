@@ -805,6 +805,21 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Services that dispatch only through this switch (sqs, kms, lambda, iam)
+	// must not run a short name the catalog assigns to a different service.
+	// FreezeClock and RunInstances are the cases that are not rewritten by
+	// normalizeAction, so the scope check cannot see the owner by itself.
+	if verified != nil && !strings.Contains(action, ":") && action != "" &&
+		foreignCatalogShortName(verified.Service, action) &&
+		!querySharedShortNameAllows(verified.Service, action) {
+		owners := catalog.ShortNameOwners(action)
+		want := owners[0]
+		s.writeAWSError(w, requestID, http.StatusForbidden, authn.CodeSignatureDoesNotMatch,
+			fmt.Sprintf("Credential should be scoped to correct service: '%s'", want),
+			readOnly, r, eventID, verified.AccessKeyID, verified.AccountID, true)
+		return
+	}
+
 	switch action {
 	case catalog.ActionSTSGetCallerIdentity, "GetCallerIdentity":
 		s.handleGetCallerIdentity(w, r, requestID, eventID, verified)
@@ -1971,6 +1986,38 @@ func invokeRESTBody(body []byte, name string) []byte {
 	return raw
 }
 
+// errorXMLNamespace picks the XML namespace for generic error responses.
+// Product builds keep the branded namespace. Stripped lab builds derive it
+// from the service the request targets, so a player reading a raw error body
+// never sees the product name. Requests that map to no modelled service fall
+// back to a neutral generic host: XML error parsers match the Error elements
+// and never the namespace itself.
+func (s *Server) errorXMLNamespace(r *http.Request) string {
+	if !s.cfg.StripProduct {
+		return "http://noctaxris.amazonaws.com/doc/2026-07-18/"
+	}
+	if r != nil {
+		parts := strings.Split(strings.Trim(strings.TrimSpace(r.URL.Path), "/"), "/")
+		if len(parts) > 0 {
+			switch parts[0] {
+			case "restapis", "apikeys", "usageplans", "vpclinks", "clientcerts", "domainnames":
+				return "https://apigateway.amazonaws.com/doc/2026-07-18/"
+			}
+		}
+		if isLambdaRESTPath(strings.TrimSpace(r.URL.Path)) {
+			return "https://lambda.amazonaws.com/doc/2026-07-18/"
+		}
+	}
+	switch host := auditEventSourceForRequest(r, ""); host {
+	case "s3.amazonaws.com":
+		return s3XMLNS
+	case "", "noctaxris.amazonaws.com":
+		return "https://aws.amazonaws.com/doc/2026-07-18/"
+	default:
+		return "https://" + host + "/doc/2026-07-18/"
+	}
+}
+
 func (s *Server) writeAWSError(
 	w http.ResponseWriter,
 	requestID string,
@@ -1989,7 +2036,7 @@ func (s *Server) writeAWSError(
 	w.WriteHeader(status)
 
 	resp := awsErrorResponse{
-		XMLNS: "http://noctaxris.amazonaws.com/doc/2026-07-18/",
+		XMLNS: s.errorXMLNamespace(r),
 		Error: awsError{
 			Code:    code,
 			Message: message,

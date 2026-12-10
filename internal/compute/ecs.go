@@ -174,6 +174,10 @@ func (c *Client) RunECSTask(ctx context.Context, opts ECSRunOpts) (string, error
 		return failAfterIMDS(fmt.Errorf("compute: ecs container start: %w", err))
 	}
 	if credID != "" {
+		// Pin the credential to this task as soon as it has an address. The
+		// sidecar denies a credential until its peer file exists, so a task that
+		// asks before this bind completes retries instead of reading a document
+		// any sibling on the network could fetch.
 		if err := c.bindECSIMDSCredentialsPeer(ctx, credID, cid); err != nil {
 			_, _ = c.cli.ContainerRemove(context.Background(), cid, client.ContainerRemoveOptions{Force: true})
 			return failAfterIMDS(fmt.Errorf("compute: ecs imds peer bind: %w", err))

@@ -13,6 +13,7 @@ type MintTempOpts struct {
 	UserName           string
 	FederatedUser      string
 	SessionPolicy      string
+	SourceIdentity     string
 	Secret             string
 	SessionToken       string
 	Expires            time.Time
@@ -68,12 +69,13 @@ func (s *Store) MintTempCredentialsOpts(opts MintTempOpts) (accessKeyID string, 
 		`INSERT INTO access_keys
 		 (access_key_id, account_id, secret_ciphertext, is_root,
 		  session_token_ciphertext, role_arn, session_name, expires_at,
-		  user_name, session_policy, federated_user, status,
+		  user_name, session_policy, federated_user, source_identity, status,
 		  mfa_authenticated, mfa_authenticated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		accessKeyID, opts.AccountID, sealedSecret, isRoot,
 		sealedToken, nullIfEmpty(opts.RoleARN), nullIfEmpty(opts.SessionName), expiresAt,
 		nullIfEmpty(opts.UserName), nullIfEmpty(opts.SessionPolicy), nullIfEmpty(opts.FederatedUser),
+		nullIfEmpty(opts.SourceIdentity),
 		AccessKeyStatusActive, mfaAuth, mfaAt,
 	)
 	if err != nil {

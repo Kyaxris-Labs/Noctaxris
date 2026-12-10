@@ -47,17 +47,20 @@ func TestEC2InstanceAndImageXML(t *testing.T) {
 		CreatedAt:        1_700_000_000_000,
 		AvailabilityZone: "us-east-1a",
 	}
-	runRaw, err := ec2svc.RunInstancesXML([]store.EC2Instance{inst}, "req-1")
+	runRaw, err := ec2svc.RunInstancesXML([]store.EC2Instance{inst}, "482173659014", "req-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(runRaw), "i-abc") || !strings.Contains(string(runRaw), "RunInstancesResponse") {
 		t.Fatalf("run=%s", runRaw)
 	}
+	if !strings.Contains(string(runRaw), "<ownerId>482173659014</ownerId>") || strings.Contains(string(runRaw), "000000000001") {
+		t.Fatalf("run owner=%s", runRaw)
+	}
 
 	img := store.EC2AMI{
 		ImageID:            "ami-1",
-		OwnerID:            "000000000001",
+		OwnerID:            store.PublicCatalogAMIOwner,
 		State:              "available",
 		Public:             true,
 		Architecture:       "x86_64",
@@ -75,15 +78,21 @@ func TestEC2InstanceAndImageXML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	descInst, err := ec2svc.DescribeInstancesXML([]store.EC2Instance{inst}, "req-3")
+	descInst, err := ec2svc.DescribeInstancesXML([]store.EC2Instance{inst}, "482173659014", "req-3")
 	if err != nil {
 		t.Fatal(err)
 	}
-	emptyDesc, err := ec2svc.DescribeInstancesXML(nil, "req-4")
+	emptyDesc, err := ec2svc.DescribeInstancesXML(nil, "482173659014", "req-4")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(descImg), "lab-ami") || !strings.Contains(string(descInst), "DescribeInstancesResponse") {
+		t.Fatalf("img=%s inst=%s", descImg, descInst)
+	}
+	if !strings.Contains(string(descImg), "<imageOwnerId>"+store.PublicCatalogAMIOwner+"</imageOwnerId>") ||
+		strings.Contains(string(descImg), "000000000001") ||
+		!strings.Contains(string(descInst), "<ownerId>482173659014</ownerId>") ||
+		strings.Contains(string(descInst), "000000000001") {
 		t.Fatalf("img=%s inst=%s", descImg, descInst)
 	}
 	if !strings.Contains(string(emptyDesc), "DescribeInstancesResponse") {

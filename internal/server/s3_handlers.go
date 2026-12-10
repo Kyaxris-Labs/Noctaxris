@@ -963,9 +963,9 @@ func (s *Server) s3GetObject(w http.ResponseWriter, r *http.Request, requestID, 
 	resource := store.ObjectARN(bucket, strings.TrimPrefix(key, "/"))
 	versionID := r.URL.Query().Get("versionId")
 	if verified != nil && verified.Principal.Kind == identity.KindAnonymous {
-		objectACL := ""
-		if head, herr := s.store.HeadObject(ref.accountID, bucket, key); herr == nil {
-			objectACL = head.CannedACL
+		objectACL, aclErr := s.store.ObjectVersionCannedACL(ref.accountID, bucket, key, versionID)
+		if aclErr != nil {
+			objectACL = ""
 		}
 		if !s.authorizeAnonymousS3Get(verified, resource, ref.policy, ref.accountID, objectACL) {
 			s.writeS3Error(w, r, requestID, eventID, verified, readOnly, http.StatusForbidden, "AccessDenied",

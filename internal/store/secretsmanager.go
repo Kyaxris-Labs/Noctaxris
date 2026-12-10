@@ -217,6 +217,13 @@ func (s *Store) resolveSecretName(accountID, nameOrARN string) (string, error) {
 		return "", fmt.Errorf("secret name is required")
 	}
 	if strings.HasPrefix(lookup, "arn:aws:secretsmanager:") {
+		// The ARN's account segment must match the lookup account. A foreign
+		// ARN names a secret this account does not own, so it resolves to
+		// nothing rather than to a same-named local secret.
+		if arnAccount := secretARNPart(lookup, 4); arnAccount != "" &&
+			strings.TrimSpace(arnAccount) != strings.TrimSpace(accountID) {
+			return "", ErrSecretNotFound
+		}
 		return secretNameFromARN(lookup)
 	}
 	row, err := s.getSecretRow(accountID, lookup)
@@ -224,6 +231,15 @@ func (s *Store) resolveSecretName(accountID, nameOrARN string) (string, error) {
 		return "", err
 	}
 	return row.Name, nil
+}
+
+// secretARNPart returns the colon-separated field at index from an ARN.
+func secretARNPart(arn string, index int) string {
+	parts := strings.SplitN(strings.TrimSpace(arn), ":", 7)
+	if index < 0 || index >= len(parts) {
+		return ""
+	}
+	return parts[index]
 }
 
 func (s *Store) getSecretRow(accountID, name string) (secretRow, error) {

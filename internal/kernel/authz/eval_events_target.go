@@ -42,9 +42,8 @@ func accountIDFromResourceARN(arn string) string {
 }
 
 // EventTargetResourcePolicyAllows reports whether policyDoc explicitly Allows action
-// on resourceARN for Principal Service = servicePrincipal or Principal AWS = account root.
-// Explicit Deny for a matching principal blocks that path. Allow when either path Allows
-// and is not Denied.
+// on resourceARN for Principal Service = servicePrincipal. Account :root does not
+// authorize the service. Explicit Deny for the service principal blocks delivery.
 //
 // When a statement includes Condition, conditionKeys must satisfy it (same engine as
 // identity Evaluate). Unpopulated aws:SourceArn / aws:SourceAccount fail closed on
@@ -66,7 +65,7 @@ func EventTargetResourcePolicyAllows(policyDoc, action, resourceARN, servicePrin
 			return false
 		}
 	}
-	var serviceDeny, serviceAllow, rootDeny, rootAllow bool
+	var serviceDeny, serviceAllow bool
 	for _, st := range doc.Statement {
 		if resourcePrincipalStatementMatches(st, action, resourceARN, conditionKeys, func(spec principalSpec) bool {
 			return principalServiceMatches(spec, servicePrincipal)
@@ -78,23 +77,17 @@ func EventTargetResourcePolicyAllows(policyDoc, action, resourceARN, servicePrin
 				serviceAllow = true
 			}
 		}
-		if resourcePrincipalStatementMatches(st, action, resourceARN, conditionKeys, func(spec principalSpec) bool {
-			return principalRootMatches(spec, accountID)
-		}) {
-			switch {
-			case strings.EqualFold(st.Effect, "Deny"):
-				rootDeny = true
-			case strings.EqualFold(st.Effect, "Allow"):
-				rootAllow = true
-			}
-		}
 	}
-	return eventTargetPathAllowed(serviceDeny, serviceAllow) || eventTargetPathAllowed(rootDeny, rootAllow)
+	// Account :root is not the service. A policy that only allows the account
+	// root does not accept delivery, and a Deny for the service principal is
+	// not cancelled by any other Allow.
+	_ = accountID
+	return eventTargetPathAllowed(serviceDeny, serviceAllow)
 }
 
-// ServicePrincipalResourcePolicyAllows is EventTargetResourcePolicyAllows without the
-// account-root OR path. Use for SES→SNS Bounce where AWS requires Principal Service
-// ses.amazonaws.com (account root alone must not authorize the publish).
+// ServicePrincipalResourcePolicyAllows reports whether policyDoc Allows action for
+// servicePrincipal. Use for SES to SNS bounce, where the principal is
+// ses.amazonaws.com. An Allow for the account root does not authorize the publish.
 func ServicePrincipalResourcePolicyAllows(policyDoc, action, resourceARN, servicePrincipal string, conditionKeys map[string]string) bool {
 	policyDoc = strings.TrimSpace(policyDoc)
 	if policyDoc == "" || action == "" || resourceARN == "" || servicePrincipal == "" {
@@ -140,13 +133,20 @@ func resourcePrincipalStatementMatches(st statement, action, resourceARN string,
 	if !effect {
 		return false
 	}
-	if st.Principal == nil || !principalCheck(*st.Principal) {
+	if st.Principal != nil && st.NotPrincipal != nil {
 		return false
 	}
-	if !actionsMatch(st.Action, action) {
+	if st.NotPrincipal != nil {
+		if principalCheck(*st.NotPrincipal) {
+			return false
+		}
+	} else if st.Principal == nil || !principalCheck(*st.Principal) {
 		return false
 	}
-	if len(st.Resource) > 0 && !resourcesMatch(st.Resource, resourceARN) {
+	if !actionElementMatches(st, action) {
+		return false
+	}
+	if !resourceElementOptionalMatches(st, resourceARN) {
 		return false
 	}
 	switch conditionApplies(st.Condition, conditionKeys) {

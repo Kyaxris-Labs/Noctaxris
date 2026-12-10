@@ -695,8 +695,8 @@ func (s *Store) ListObjectsV2(accountID, bucket, prefix, delimiter string) (List
 	}
 	rows, err := s.db.Query(
 		`SELECT account_id, bucket, key, etag, size, content_type, sse_algorithm, kms_key_id, sealed_dek, storage_path, last_modified
-		 FROM s3_objects WHERE account_id = ? AND bucket = ? AND key LIKE ? ORDER BY key`,
-		accountID, bucket, prefix+"%",
+		 FROM s3_objects WHERE account_id = ? AND bucket = ? AND key LIKE ? ESCAPE '\' ORDER BY key`,
+		accountID, bucket, escapeLikePrefix(prefix),
 	)
 	if err != nil {
 		return ListObjectsResult{}, fmt.Errorf("list objects: %w", err)
@@ -998,8 +998,8 @@ func (s *Store) ListMultipartUploads(accountID, bucket, prefix string) ([]Multip
 	rows, err := s.db.Query(
 		`SELECT upload_id, account_id, bucket, key, content_type, sse_algorithm, kms_key_id, sealed_dek,
 		        COALESCE(sse_kms_context, ''), initiated
-		 FROM s3_multipart_uploads WHERE account_id = ? AND bucket = ? AND key LIKE ? ORDER BY key`,
-		accountID, bucket, prefix+"%",
+		 FROM s3_multipart_uploads WHERE account_id = ? AND bucket = ? AND key LIKE ? ESCAPE '\' ORDER BY key`,
+		accountID, bucket, escapeLikePrefix(prefix),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list multipart uploads: %w", err)

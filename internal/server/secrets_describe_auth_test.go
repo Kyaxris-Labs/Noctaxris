@@ -156,3 +156,46 @@ func TestDescribeSecretAuthHidesExistenceAndKeepsResourceDeny(t *testing.T) {
 	}
 	assertSingle(resourceDenied.Body.String(), resourceDenied.Code, "AccessDeniedException")
 }
+
+// TestGetSecretValueAuthHidesExistence covers the same ordering for a value
+// read: a caller without permission on the name gets AccessDenied whether or
+// not the secret exists.
+func TestGetSecretValueAuthHidesExistence(t *testing.T) {
+	srv, st, _ := newTestServerStore(t)
+	handler := srv.Handler()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	create := mustSecretsJSON(t, handler, "CreateSecret", map[string]any{
+		"Name":         "value-hidden",
+		"SecretString": "value",
+	}, now)
+	if create.Code != http.StatusOK {
+		t.Fatalf("CreateSecret status=%d body=%q", create.Code, create.Body.String())
+	}
+
+	_, readerARN, err := st.CreateUser(testAccountID, "value-denied")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerKey, readerSecret, err := st.CreateUserAccessKey(testAccountID, "value-denied")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// DescribeSecret only: enough to know the name, not enough to read it.
+	policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"secretsmanager:DescribeSecret","Resource":"*"}]}`
+	if err := st.PutInlinePolicy(readerARN, "describe-only", policy); err != nil {
+		t.Fatal(err)
+	}
+
+	existing := mustSecretsJSONWithCreds(t, handler, "GetSecretValue", map[string]any{"SecretId": "value-hidden"}, readerKey, readerSecret, now)
+	if existing.Code != http.StatusForbidden || !strings.Contains(existing.Body.String(), "AccessDeniedException") {
+		t.Fatalf("existing secret status=%d body=%q", existing.Code, existing.Body.String())
+	}
+	missing := mustSecretsJSONWithCreds(t, handler, "GetSecretValue", map[string]any{"SecretId": "value-missing"}, readerKey, readerSecret, now)
+	if missing.Code != http.StatusForbidden || !strings.Contains(missing.Body.String(), "AccessDeniedException") {
+		t.Fatalf("missing secret status=%d body=%q", missing.Code, missing.Body.String())
+	}
+	if strings.Contains(missing.Body.String(), "can't find") {
+		t.Fatalf("missing secret leaked not-found: %q", missing.Body.String())
+	}
+}

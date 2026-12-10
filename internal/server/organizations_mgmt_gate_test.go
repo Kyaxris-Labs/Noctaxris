@@ -114,7 +114,8 @@ func TestAssumeRootRequiresManagementAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assumeBody := "Action=AssumeRoot&Version=2011-06-15&TargetAccount=" + memberB
+	assumeBody := "Action=AssumeRoot&Version=2011-06-15&TargetAccount=" + memberB +
+		"&TaskPolicyArn.arn=arn:aws:iam::aws:policy/root-task/IAMAuditRootUserCredentials"
 	req := mustNewRequest(t, http.MethodPost, "http://127.0.0.1:4566/", []byte(assumeBody))
 	signHeader(t, req, []byte(assumeBody), memberAKID, memberSecret, testRegion, "sts", now)
 	rec := httptest.NewRecorder()
@@ -127,8 +128,31 @@ func TestAssumeRootRequiresManagementAccount(t *testing.T) {
 	signHeader(t, req, []byte(assumeBody), testAccessKey, testSecret, testRegion, "sts", now)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "AccessDenied") {
+		t.Fatalf("management root AssumeRoot want AccessDenied status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	if _, _, err := st.CreateUser(testAccountID, "org-assume-root"); err != nil {
+		t.Fatal(err)
+	}
+	adminKey, adminSecret, err := st.CreateUserAccessKey(testAccountID, "org-assume-root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowAssume := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRoot","Resource":"*"}]}`
+	polARN, err := st.CreateManagedPolicy(testAccountID, "AllowAssumeRoot", allowAssume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AttachUserPolicy(testAccountID, "org-assume-root", polARN); err != nil {
+		t.Fatal(err)
+	}
+	req = mustNewRequest(t, http.MethodPost, "http://127.0.0.1:4566/", []byte(assumeBody))
+	signHeader(t, req, []byte(assumeBody), adminKey, adminSecret, testRegion, "sts", now)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ASIA") {
-		t.Fatalf("management AssumeRoot status=%d body=%q", rec.Code, rec.Body.String())
+		t.Fatalf("management IAM AssumeRoot status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }
 

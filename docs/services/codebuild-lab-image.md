@@ -13,7 +13,7 @@ Noctaxris `AllowImagePull` already permits lab registry refs shaped as `ACCOUNT/
 | CreateProject / CLI | `127.0.0.1:4566/ACCOUNT/codebuild-lab:1.0.0` |
 | DinD pull (automatic rewrite) | `host.docker.internal:<listenPort>/ACCOUNT/codebuild-lab:1.0.0` |
 
-Do not set `environment.image` to arbitrary Docker Hub tags. Unallowlisted hosts fail closed. Extra prefixes via `NOCTAXRIS_IMAGE_PULL_ALLOWLIST` still require digests for registry hosts.
+Do not set `environment.image` to arbitrary Docker Hub tags. Unallowlisted hosts fail closed. Extra prefixes via `NOCTAXRIS_IMAGE_PULL_ALLOWLIST` still require digests when the prefix names a registry host (dot or port in the first component).
 
 Pinned public bases such as `alpine:3.20` remain available for minimal smoke; this image is for labs that need AWS-shaped tooling inside the build container.
 

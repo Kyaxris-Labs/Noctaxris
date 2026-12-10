@@ -84,11 +84,13 @@ func (s *Server) handleRegistryV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	accountID, token, principalARN, ok := s.authenticateRegistry(r)
+	scope, token, ok := s.authenticateRegistryScope(r)
 	if !ok {
 		s.writeRegistryUnauthorized(w)
 		return
 	}
+	accountID := scope.AccountID
+	principalARN := scope.Principal
 
 	route, err := parseRegistryRoute(path)
 	if err != nil {
@@ -113,7 +115,15 @@ func (s *Server) handleRegistryV2(w http.ResponseWriter, r *http.Request) {
 		s.writeRegistryError(w, http.StatusNotFound, "NAME_UNKNOWN", "repository name not known to registry")
 		return
 	}
-	if !s.authorizeRegistryV2(accountID, principalARN, route.repoName, action) {
+	// A layer-scoped token carries its own authorization for one blob read, so
+	// a leaked download URL cannot be turned into a push or a broader pull. Any
+	// other token is a registry credential and must pass IAM authorization.
+	if strings.TrimSpace(scope.RepoName) != "" {
+		if !registryScopeAllows(scope, r.Method, route.repoName, route.remainder) {
+			s.writeRegistryDenied(w)
+			return
+		}
+	} else if !s.authorizeRegistryV2(accountID, principalARN, route.repoName, action) {
 		s.writeRegistryDenied(w)
 		return
 	}
@@ -186,15 +196,43 @@ func (s *Server) handleRegistryToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) authenticateRegistry(r *http.Request) (accountID, token, principalARN string, ok bool) {
-	token = extractRegistryToken(r)
+	scope, token, ok := s.authenticateRegistryScope(r)
+	return scope.AccountID, token, scope.Principal, ok
+}
+
+// authenticateRegistryScope resolves the bearer or query token to its scope.
+// A scoped token (issued for one layer download) reports the repository and
+// digest it may read; callers must enforce that scope on the request route.
+func (s *Server) authenticateRegistryScope(r *http.Request) (store.AuthorizationTokenScope, string, bool) {
+	token := extractRegistryToken(r)
 	if token == "" {
-		return "", "", "", false
+		return store.AuthorizationTokenScope{}, "", false
 	}
-	accountID, principalARN, _, err := s.store.ValidateAuthorizationToken(token)
+	scope, _, err := s.store.ValidateAuthorizationTokenScope(token)
 	if err != nil {
-		return "", "", "", false
+		return store.AuthorizationTokenScope{}, "", false
 	}
-	return accountID, token, principalARN, true
+	return scope, token, true
+}
+
+// registryScopeAllows reports whether a token scope permits this registry
+// request. An account-wide token (empty RepoName) is unrestricted, matching
+// GetAuthorizationToken. A layer-scoped token may only read that repository's
+// blob at the digest it was issued for.
+func registryScopeAllows(scope store.AuthorizationTokenScope, method, repoName, remainder string) bool {
+	if strings.TrimSpace(scope.RepoName) == "" {
+		return true
+	}
+	if scope.RepoName != repoName {
+		return false
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	if strings.HasPrefix(remainder, "blobs/uploads/") || !strings.HasPrefix(remainder, "blobs/") {
+		return false
+	}
+	return strings.TrimPrefix(remainder, "blobs/") == scope.LayerDigest
 }
 
 // registryV2Action maps Registry V2 methods to ECR IAM actions used by authorizeECR.
@@ -551,7 +589,7 @@ func (s *Server) handleRegistryBlobUpload(w http.ResponseWriter, r *http.Request
 			return
 		}
 		uploadID = uuid.NewString()
-		if err := s.initRegistryUpload(uploadID); err != nil {
+		if err := s.initRegistryUpload(uploadID, accountID, repoName); err != nil {
 			s.writeRegistryError(w, http.StatusInternalServerError, "UNKNOWN", "internal error")
 			return
 		}
@@ -563,6 +601,10 @@ func (s *Server) handleRegistryBlobUpload(w http.ResponseWriter, r *http.Request
 	case http.MethodPatch:
 		if uploadID == "" {
 			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.registryUploadOwnedBy(uploadID, accountID, repoName) {
+			s.writeRegistryError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "upload unknown")
 			return
 		}
 		size, err := s.appendRegistryUpload(uploadID, r)
@@ -587,6 +629,10 @@ func (s *Server) handleRegistryBlobUpload(w http.ResponseWriter, r *http.Request
 		}
 		if uploadID == "" {
 			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.registryUploadOwnedBy(uploadID, accountID, repoName) {
+			s.writeRegistryError(w, http.StatusNotFound, "BLOB_UPLOAD_UNKNOWN", "upload unknown")
 			return
 		}
 		if err := s.finalizeRegistryUpload(uploadID, r, digest); err != nil {
@@ -692,7 +738,7 @@ func (s *Server) writeRegistryBlobFromRequest(r *http.Request, digest string) er
 	return nil
 }
 
-func (s *Server) initRegistryUpload(uploadID string) error {
+func (s *Server) initRegistryUpload(uploadID, accountID, repoName string) error {
 	path, err := registryUploadPath(s.cfg.DataRoot, uploadID)
 	if err != nil {
 		return err
@@ -704,7 +750,36 @@ func (s *Server) initRegistryUpload(uploadID string) error {
 	if err != nil {
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	// Record the account and repository that opened the session. Upload ids are
+	// global, so without this a caller authorized on one repository could finish
+	// a session another repository started.
+	return os.WriteFile(registryUploadMetaPath(path), []byte(accountID+"\n"+repoName), 0o600)
+}
+
+func registryUploadMetaPath(uploadPath string) string {
+	return uploadPath + ".meta"
+}
+
+// registryUploadOwnedBy reports whether an upload session was opened by this
+// account and repository. A session with no metadata file was never initialized
+// by this server, so it is not usable.
+func (s *Server) registryUploadOwnedBy(uploadID, accountID, repoName string) bool {
+	path, err := registryUploadPath(s.cfg.DataRoot, uploadID)
+	if err != nil {
+		return false
+	}
+	raw, err := os.ReadFile(registryUploadMetaPath(path))
+	if err != nil {
+		return false
+	}
+	ownerAccount, ownerRepo, ok := strings.Cut(string(raw), "\n")
+	if !ok {
+		return false
+	}
+	return strings.TrimSpace(ownerAccount) == accountID && strings.TrimSpace(ownerRepo) == repoName
 }
 
 func (s *Server) appendRegistryUpload(uploadID string, r *http.Request) (int64, error) {
@@ -1116,6 +1191,9 @@ func registryManifestRelPath(accountID, repoName, digest string) (string, error)
 	algo, hexPart, err := parseRegistryDigest(digest)
 	if err != nil {
 		return "", err
+	}
+	if store.RepositoryNameEscapes(repoName) || store.RepositoryNameEscapes(accountID) {
+		return "", fmt.Errorf("invalid repository name")
 	}
 	return filepath.Join("ecr", "manifests", accountID, repoName, algo, hexPart+".json"), nil
 }

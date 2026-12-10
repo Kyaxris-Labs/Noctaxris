@@ -26,13 +26,15 @@ Without `NOCTAXRIS_DOCKER_HOST` / engine, `RunInstances` still returns instance 
 | `ami-ubuntu2204` | `public.ecr.aws/docker/library/ubuntu:22.04` |
 | unknown AMI | default alpine pin above |
 
+`DescribeImages` sets `imageOwnerId` to `137112412989` on every catalog image. That is the account AWS prints for Amazon-published images. `imageLocation` is that account, a slash, and the image name. `RunInstances` and `DescribeInstances` set reservation `ownerId` to the caller account.
+
 ### UserData
 
 On first transition to `running` (container create), Noctaxris decodes base64 `UserData` when needed and runs the script once via nested `docker exec` (`sh`). Failures are logged; **`RunInstances` still succeeds** and the instance stays `running`. `DescribeInstances` XML omits the UserData body (store retains it for bootstrap). UserData is not re-executed on `StartInstances` after stop.
 
 ### Instance metadata (IMDSv2)
 
-A DinD-only sidecar (`noctaxris-ec2-imds`) on Internal `noctaxris-ec2` serves metadata under `AWS_EC2_METADATA_SERVICE_ENDPOINT` (`http://169.254.169.254:9255`). ExtraHosts maps `169.254.169.254` to the sidecar IPv4 address. **No host port publish** (not Floci host `:9169`). Lookup is by the requesting container IP.
+A DinD-only sidecar (`noctaxris-ec2-imds`) on Internal `noctaxris-ec2` serves metadata under `AWS_EC2_METADATA_SERVICE_ENDPOINT` (`http://169.254.169.254:9255`). ExtraHosts maps `169.254.169.254` to the sidecar IPv4 address. **No host port publish** (not Floci host `:9169`). Lookup is by the requesting container IP. Register and terminate remove that address's metadata file before a new document is written, so a failed register does not leave the previous instance's role.
 
 IPv6 metadata is not served. `fd00:ec2::254` is not assigned on the IPv4 `noctaxris-ec2` bridge, and ExtraHosts does not route that address.
 
@@ -54,7 +56,7 @@ Every GET path below requires header `X-aws-ec2-metadata-token`. A missing token
 |------|---------|
 | Instances | `RunInstances`, `DescribeInstances`, `TerminateInstances`, `StopInstances`, `StartInstances` |
 | Regions | `DescribeRegions` (enabled lab region `us-east-1`; Query `regionInfo` / `opt-in-not-required`) |
-| Images | `DescribeImages` (lab catalog; optional `ImageId.N` filter) |
+| Images | `DescribeImages` (lab catalog; optional `ImageId.N` filter). Catalog `imageOwnerId` is `137112412989`. Reservation `ownerId` is the caller account |
 | Bootstrap | UserData exec once on create; IMDSv2 sidecar (DinD-internal, IPv4 only) |
 | VPC / subnet | `CreateVpc`, `DeleteVpc`, `DescribeVpcs`; `CreateSubnet`, `DeleteSubnet`, `DescribeSubnets` (metadata: Ids, CidrBlock, State=`available`, AZ) |
 | Security groups | `CreateSecurityGroup`, `DeleteSecurityGroup`, `DescribeSecurityGroups`, `AuthorizeSecurityGroupIngress` / `Egress`, `RevokeSecurityGroupIngress` / `Egress` (rules persisted; not enforced on DinD) |
@@ -112,5 +114,5 @@ Unit tests cover UserData base64 decode, IMDSv2 token TTL and role credential JS
 - SSH key injection
 - RebootInstances, host port publish / socat forwards
 - Security group or ENI enforcement on nested Docker networking
-- Owner/Filter name depth beyond ImageId for DescribeImages
+- `DescribeImages` filters other than `ImageId` (owner, name)
 - ASG DesiredCapacity → RunInstances reconcile (see [autoscaling.md](autoscaling.md))

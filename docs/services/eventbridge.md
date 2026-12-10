@@ -24,7 +24,7 @@ Bus, rule, and target metadata live in SQLite.
 
 EventBridge control-plane APIs use identity `EvaluateFull` on bus and rule ARNs.
 
-`PutEvents` uses dataplane dual-eval against the bus resource policy (`EvaluateResourceAccess`). Cross-account PutEvents requires a bus ARN in `EventBusName` and a bus policy Allow for the caller.
+`PutEvents` uses dataplane dual-eval against the bus resource policy (`EvaluateResourceAccess`). Cross-account PutEvents requires a bus ARN in `EventBusName` and a bus policy Allow for the caller. A missing bus is authorized against the named ARN before the response is `AccessDenied` or `NotFound`. `PutEvents` creates the caller's own default bus when that bus is missing. It does not create another account's default bus. Entries keep the bus owner, so two accounts can use the same bus name.
 
 `DescribeRule` and `ListTargetsByRule` keep identity-only authorization for the bus owner. A caller in another account must pass identity and bus-policy checks for `events:DescribeRule` or `events:ListTargetsByRule` on the rule ARN. A policy resource that names the bus ARN covers rules on that bus. Denial is `AccessDeniedException` and does not confirm that a foreign rule exists. A missing rule after an allow is `ResourceNotFoundException`. `aws:SourceAccount` on that check is the caller account.
 
@@ -48,7 +48,7 @@ QUEUE_ARN=$(aws sqs get-queue-attributes \
   --endpoint-url "$EP" \
   --query Attributes.QueueArn --output text)
 
-# Without RoleArn, the queue policy must Allow events.amazonaws.com (or account root) for sqs:SendMessage.
+# Without RoleArn, the queue policy must Allow events.amazonaws.com for sqs:SendMessage.
 EB_POLICY='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"events.amazonaws.com"},"Action":"sqs:SendMessage","Resource":"*"}]}'
 aws sqs set-queue-attributes \
   --queue-url "$QUEUE_URL" \

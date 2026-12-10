@@ -134,11 +134,15 @@ Noctaxris does not enforce Amazon VPC routing, security-group filters, or Privat
 - Same-account identity: `Evaluate` / `EvaluateFull` (identity, boundary, SCP, RCP)
 - Resource-policy dataplane (S3, SQS, Lambda, ECR, SNS, Secrets, DynamoDB): same-account Allow if identity **or** resource policy Allows (Deny-overrides). Cross-account Allow only when identity **and** resource policy both Allow. Empty resource policy denies cross-account callers.
 - KMS: `EvaluateKMS`. Key-policy explicit Allow (or grant) is always required. Cross-account also needs caller identity Allow.
-- Organizations SCP/RCP: collected from account attachments, OU path to root, and root. Management account exempt.
+- Organizations SCP/RCP: collected from account attachments, OU path to root, and root. Management account exempt. A resource in another account is also checked against that account's RCP.
 - Lambda configure: `CheckPassRole` (caller `iam:PassRole` plus `lambda.amazonaws.com` trust)
-- Session policies: `EvaluateWithSession` intersection
+- Session policies: every session document must Allow. A present session policy constrains root `GetFederationToken`.
 - Cross-account AssumeRole: `EvaluateCrossAccount` (trust dual-eval, separate from resource dual-eval)
 - Condition request context: populates cataloged keys such as `aws:SourceIp`, `aws:PrincipalArn`, and ResourceTag keys when present
+- Credential scope: a SigV4 scope may only run an action its service owns. A catalog short name signed for another service is `SignatureDoesNotMatch`. Data-plane IoT names (`iotdata`, `iot-data`, `iotdevicegateway`, `iot-jobs-data`) do not reach `iot:*` control-plane actions except the listed shadow and retained reads, and control-plane `iot` does not read data-plane REST.
+- Service delivery: the destination resource policy must Allow the service principal. An Allow for the account `:root` does not deliver.
+- Explicit Deny and root: an identity Deny and a catalog-unknown condition key apply to root on the resource OR path. Root short-circuits only the identity Allow.
+- Existence disclosure: KMS, Secrets Manager, DynamoDB, SQS, Lambda, and ECR authorize against the ARN named in the request before reporting a missing resource, so a denied caller cannot enumerate names.
 
 ## Identity and data
 

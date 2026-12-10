@@ -227,8 +227,10 @@ func ecsIMDSSidecarCmd() string {
 // ecsIMDSHandlerPython is the sidecar HTTP server: GET of an exact
 // /v2/credentials/<uuid> file only. Directory URLs, other methods, and
 // non-UUID paths return 404 (OWASP deny-by-default; no SimpleHTTP listing).
-// When a sibling <uuid>.peer file exists, only that TCP peer IP may read the
-// credential (bound after task start on Internal noctaxris-ecs).
+// A credential is readable only after its sibling <uuid>.peer file names the
+// task address; until that bind happens the document is denied, so a task
+// that starts and asks before the pin completes retries instead of exposing
+// credentials to any sibling on noctaxris-ecs.
 func ecsIMDSHandlerPython(root string, port int, bind string) string {
 	if strings.TrimSpace(bind) == "" {
 		bind = "0.0.0.0"
@@ -249,7 +251,7 @@ class H(BaseHTTPRequestHandler):
     def _peer_allowed(self, base, cred_id):
         peer_path = base / (cred_id + ".peer")
         if not peer_path.is_file():
-            return True
+            return False
         try:
             allowed = peer_path.read_text().strip()
         except Exception:

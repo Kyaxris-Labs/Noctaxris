@@ -242,7 +242,7 @@ func TestS3SelectObjectContentRequiresGetObject(t *testing.T) {
 	}
 }
 
-func TestDynamoPartiQLRequiresExecuteStatement(t *testing.T) {
+func TestDynamoPartiQLUsesPartiQLActions(t *testing.T) {
 	srv, st, _ := newTestServerStore(t)
 	handler := srv.Handler()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -267,6 +267,9 @@ func TestDynamoPartiQLRequiresExecuteStatement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// PutItem is not a PartiQL permission: PartiQL statements authorize against
+	// their own dynamodb:PartiQL* action, matching the AWS service authorization
+	// table where ExecuteStatement is not an IAM action.
 	allowPut := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:PutItem","dynamodb:DescribeTable"],"Resource":"*"}]}`
 	polARN, err := st.CreateManagedPolicy(testAccountID, "DDBPutOnly", allowPut)
 	if err != nil {
@@ -281,6 +284,31 @@ func TestDynamoPartiQLRequiresExecuteStatement(t *testing.T) {
 	}, akid, secret, now)
 	if ins.Code != http.StatusForbidden {
 		t.Fatalf("PartiQL INSERT with PutItem-only status=%d body=%q", ins.Code, ins.Body.String())
+	}
+	if !strings.Contains(ins.Body.String(), "dynamodb:PartiQLInsert") {
+		t.Fatalf("PartiQL INSERT denial should name dynamodb:PartiQLInsert: %s", ins.Body.String())
+	}
+
+	// Granting the PartiQL write action allows the same statement.
+	polARN, err = st.CreateManagedPolicy(testAccountID, "DDBPartiQLWrite",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:PartiQLInsert","dynamodb:PartiQLSelect","dynamodb:PartiQLDelete","dynamodb:PartiQLUpdate"],"Resource":"*"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AttachUserPolicy(testAccountID, userName, polARN); err != nil {
+		t.Fatal(err)
+	}
+	ok := mustDynamoJSONWithCreds(t, handler, "ExecuteStatement", map[string]any{
+		"Statement": `INSERT INTO "` + tableName + `" VALUE {'pk': 'a'}`,
+	}, akid, secret, now)
+	if ok.Code != http.StatusOK {
+		t.Fatalf("PartiQL INSERT with PartiQLInsert status=%d body=%q", ok.Code, ok.Body.String())
+	}
+	sel := mustDynamoJSONWithCreds(t, handler, "ExecuteStatement", map[string]any{
+		"Statement": `SELECT * FROM "` + tableName + `" WHERE pk = 'a'`,
+	}, akid, secret, now)
+	if sel.Code != http.StatusOK {
+		t.Fatalf("PartiQL SELECT with PartiQLSelect status=%d body=%q", sel.Code, sel.Body.String())
 	}
 }
 
