@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.10.1
+
+Patch after 1.10.0: Go 1.27.5 for stdlib govulncheck clear. Docker Hub: `kyaxris/noctaxris` (`1.10.1`, `1.10`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
+
+- Toolchain: Go 1.27.5. Digest-pinned `golang:1.27.5-bookworm` (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049, GO-2026-7051, GO-2026-7052). `golang.org/x/crypto` v0.61.0, `golang.org/x/net` v0.65.0, and related `x/sys` / `x/text` indirects.
+
 ## 1.10.0
 
 Minor after 1.9.4: credential scope, session policies, and cross-account delivery checks. Docker Hub: `kyaxris/noctaxris` (`1.10.0`, `1.10`, `1`, `latest`). Cut steps: [docs/release.md](docs/release.md).
